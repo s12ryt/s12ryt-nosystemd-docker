@@ -566,12 +566,41 @@ setup_docker_apt_repo() { # distro(debian|ubuntu)
     apt-get update -y || return 1
 }
 
+_free_mb() { # <path> — 輸出該路徑所在掛載點的可用空間(MB);df 失敗時輸出空
+    df -Pm "$1" 2>/dev/null | awk 'NR==2 {print $4; exit}'
+}
+
+# 安裝前磁碟空間預檢:apt 在半殘狀態炸開會留下 not fully installed 的
+# dpkg 中間態(比不裝更糟)。不足時先 apt-get clean 自救,複查仍不足才 die。
+ensure_free_space() {
+    [[ "${DSND_SKIP_SPACE_CHECK:-}" == "1" ]] && return 0
+    local min="${DSND_MIN_FREE_MB:-500}"
+    local paths=("/")
+    [[ -d /var/cache/apt ]] && paths=("/var/cache/apt" "/")
+    local path mb
+    for path in "${paths[@]}"; do
+        mb="$(_free_mb "$path")"
+        [[ "$mb" =~ ^[0-9]+$ ]] || continue   # df 不可用時不擋安裝
+        if (( mb < min )); then
+            if command -v apt-get >/dev/null 2>&1; then
+                warn "可用空間不足($path 僅 ${mb}MB < ${min}MB),清理 apt 緩存後重試…"
+                apt-get clean 2>/dev/null || true
+                mb="$(_free_mb "$path")"
+            fi
+            if (( mb < min )); then
+                die "磁碟空間不足:$path 僅剩 ${mb}MB(需要 ${min}MB)。清理建議:apt-get clean / apt-get autoremove -y / dpkg --configure -a(修復中斷安裝)/ df -h 查大檔;或以 DSND_MIN_FREE_MB=<MB> 下調閾值、DSND_SKIP_SPACE_CHECK=1 跳過檢查後重試"
+            fi
+        fi
+    done
+}
+
 install_docker_apt() { # distro
     local distro="$1"
     if command -v dockerd >/dev/null 2>&1 && [[ -z "${DSND_FORCE_INSTALL:-}" ]]; then
         log "dockerd 已安裝,跳過 engine 安裝"
         return 0
     fi
+    ensure_free_space
     export DEBIAN_FRONTEND=noninteractive
     log "配置 Docker 官方 apt 倉庫($distro)…"
     if setup_docker_apt_repo "$distro"; then
@@ -593,6 +622,7 @@ install_docker_alpine() {
         log "dockerd 已安裝,跳過 engine 安裝"
         return 0
     fi
+    ensure_free_space
     log "apk 安裝 docker + compose…"
     apk add --no-cache docker docker-cli-compose
 }
