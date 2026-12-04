@@ -224,6 +224,15 @@ test_status_text_running_and_paused() {
     assert_eq "created 應顯示 Created" Created "$(_dsnd_status_text n1 created)"
 }
 
+test_human_kb_robust() {
+    _clear_overrides
+    assert_eq "空字串參數應視為 0kB" "0kB" "$(_dsnd_human_kb "" 2>/dev/null)"
+    assert_eq "無參數應視為 0kB" "0kB" "$(_dsnd_human_kb 2>/dev/null)"
+    assert_eq "非數字應視為 0kB" "0kB" "$(_dsnd_human_kb abc 2>/dev/null)"
+    assert_eq "1536kB 應為 1.5MB" "1.5MB" "$(_dsnd_human_kb 1536)"
+    assert_not_contains "空字串不得出現算術錯誤" "syntax error" "$(_dsnd_human_kb "" 2>&1)"
+}
+
 test_dsnd_docker_dispatch() {
     _clear_overrides
     _cp_setup; _cp_fake_chroot

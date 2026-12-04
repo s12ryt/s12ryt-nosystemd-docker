@@ -26,12 +26,12 @@
 #   scrub proxy(proxy_start / proxy_stop) L710-754
 #   共用工具(dsnd_pkg_install / _dsnd_goarch / _dsnd_ref_norm / _dsnd_img_safe / _dsnd_tpl_fill) L757-848
 #   映像清洗(install_scrub_tools / do_scrub_pull / _dsnd_json_arr_to_args) L855-953
-#   容器執行核心(docker run 相容)(_dsnd_run_parse / _dsnd_run_prepare / dsnd_cmd_run / dsnd_cmd_ps / dsnd_cmd_exec) L963-2354
-#   docker 指令接管與無掛載映像庫(_dsnd_docker_takeover / dsnd_ml_pull / dsnd_cmd_images / dsnd_cmd_rmi) L2350-2919
-#   JSON 與映像工具(_dsnd_json_field / _dsnd_oci_config / _dsnd_load_image_config / _dsnd_materialize) L2898-3065
-#   執行期檔案 / 卷 / system / compose / 總分派(dsnd_docker_volume / dsnd_compose / dsnd_docker) L3037-3674
-#   安裝編排(provision_with_fallback / do_install) L3677-3800
-#   摘要 / 診斷 / 用法 / 入口(print_summary / do_doctor / usage / main) L3802-4087
+#   容器執行核心(docker run 相容)(_dsnd_run_parse / _dsnd_run_prepare / dsnd_cmd_run / dsnd_cmd_ps / dsnd_cmd_exec) L963-2357
+#   docker 指令接管與無掛載映像庫(_dsnd_docker_takeover / dsnd_ml_pull / dsnd_cmd_images / dsnd_cmd_rmi) L2353-2922
+#   JSON 與映像工具(_dsnd_json_field / _dsnd_oci_config / _dsnd_load_image_config / _dsnd_materialize) L2901-3068
+#   執行期檔案 / 卷 / system / compose / 總分派(dsnd_docker_volume / dsnd_compose / dsnd_docker) L3040-3677
+#   安裝編排(provision_with_fallback / do_install) L3680-3803
+#   摘要 / 診斷 / 用法 / 入口(print_summary / do_doctor / usage / main) L3805-4090
 #
 # 用法:
 #   sudo ./docker-nosystemd.sh install          # 一鍵安裝 + 配置 + 啟動
@@ -1057,10 +1057,13 @@ _dsnd_json_arr() { # <項目…> — JSON 陣列(各項以字串處理)
     printf '%s]\n' "$o"
 }
 
-_dsnd_human_kb() { # <KB> — docker 風格大小
-    if (( $1 < 1024)); then echo "$1kB"
-    elif (( $1 < 1048576)); then echo "$(( $1 / 1024)).$(( ($1 % 1024) * 10 / 1024))MB"
-    else echo "$(( $1 / 1048576)).$(( ($1 % 1048576) * 10 / 1048576))GB"; fi
+_dsnd_human_kb() { # <KB> — docker 風格大小(容忍空值與非數字)
+    local k="${1:-0}"
+    k="${k//[^0-9]/}"
+    k="${k:-0}"
+    if (( k < 1024)); then echo "${k}kB"
+    elif (( k < 1048576)); then echo "$(( k / 1024)).$(( (k % 1024) * 10 / 1024))MB"
+    else echo "$(( k / 1048576)).$(( (k % 1048576) * 10 / 1048576))GB"; fi
 }
 
 _dsnd_print_table() { # <表頭欄位…>;stdin = 資料列(TAB 分隔)
@@ -2444,12 +2447,12 @@ _dsnd_docker_takeover() { # <bindir>
         real="$(head -n 1 "$home/takenover" 2>/dev/null)"
         real="${real:-$bindir/docker}"
     else
-        warn "找不到真實 docker CLI,略過指令接管"
-        return 1
+        warn "找不到真實 docker CLI:只部署相容層包裝(需要真實 CLI 的子命令會失敗)"
+        real=""
     fi
-    _dsnd_write_mountless_wrapper "$real" "$home/docker" "$bindir"
+    [[ -z "$real" || "$real" == "$bindir/docker" ]] || _dsnd_write_mountless_wrapper "$real" "$home/docker" "$bindir"
     _dsnd_write_mountless_wrapper "$bindir/docker" "$home/docker" "$bindir"
-    log "docker 指令接管:真實 CLI 移至 $home/docker,($real)改為包裝"
+    log "docker 指令接管:$bindir/docker 改為包裝${real:+;真實 CLI 移至 $home/docker($real)}"
 }
 
 # 以預設 PATH 驗證 docker 指令會解析到包裝(DSND_VERIFY_PATH 可覆寫供測試)

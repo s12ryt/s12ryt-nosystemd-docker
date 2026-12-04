@@ -178,12 +178,31 @@ test_install_mountless_tools_deploys_when_needed() {
     : > "$T/pkg3.calls"
     dsnd_pkg_install() { echo "pkg $*" >>"$T/pkg3.calls"; _ml_fake_tools "$fake"; }
     mountless_needed() { return 0; }
+    _dsnd_docker_takeover() { _dsnd_write_mountless_wrapper "$1/docker" /usr/bin/docker "$1"; }  # 不得動到宿主 CLI
+    _dsnd_takeover_verify() { return 0; }
     DSND_BIN_DIR="$bindir" DSND_SKOPEO_BIN="$fake/skopeo" DSND_UMOCI_BIN="$fake/umoci" \
         install_mountless_tools >/dev/null 2>&1
     assert_file_exists "環境需要時應自動部署 wrapper" "$bindir/docker"
     assert_contains "環境需要時應安裝缺的工具" "skopeo umoci" "$(cat "$T/pkg3.calls")"
     assert_eq "環境需要時應標記啟用" "1" "${DSND_MOUNTLESS_ACTIVE:-0}"
     _ml_unset_mode
+    _clear_overrides
+}
+
+test_docker_takeover_without_real_cli() {
+    _clear_overrides
+    local bindir="$T/ml-bin6" fake="$T/ml-fakebin6" out rc
+    mkdir -p "$bindir" "$fake"
+    local _t _p
+    for _t in cat chmod mkdir mv rm head grep realpath; do
+        _p="$(command -v "$_t" 2>/dev/null)" || continue
+        ln -sf "$_p" "$fake/$_t"
+    done
+    out="$( export PATH="$fake" DSND_REAL_DOCKER_HOME="$T/ml-home6"; _dsnd_docker_takeover "$bindir" 2>&1 )" && rc=0 || rc=$?
+    assert_eq "找不到真實 docker CLI 時仍應成功" "0" "$rc"
+    assert_file_exists "找不到真實 CLI 也要部署包裝" "$bindir/docker"
+    assert_contains "包裝應標記無掛載模式" "DSND-MODE: mountless" "$(cat "$bindir/docker" 2>/dev/null)"
+    assert_contains "應說明只有相容層可用" "相容層" "$out"
     _clear_overrides
 }
 
