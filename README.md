@@ -3,7 +3,7 @@
 在**沒有 systemd 的環境**中安裝並運行 Docker 的單檔案腳本 — 專為「Docker 裡面的 VPS」(容器型 VPS / LXC / chroot 環境)設計。
 
 自動完成:Docker Engine + Compose v2 安裝、核心能力探測(iptables / bridge / overlay)、`daemon.json` 降級配置、開機自啟注入,全程冪等,可重複執行。
-有些容器平台把 `mount` / `unshare` / user namespace 全部封死(無 `CAP_SYS_ADMIN`,連 `unshare -U` 也被拒)。此時 dockerd 自己的層存儲必死,腳本會自動啟用**無掛載模式**:`docker pull / run` 改走 skopeo + umoci + chroot,不經 dockerd(見下方「無掛載模式」章節)。
+有些容器平台把 `mount` / `unshare` / user namespace 全部封死(無 `CAP_SYS_ADMIN`,連 `unshare -U` 也被拒)。此時 dockerd 自己的層存儲必死,腳本會自動啟用**無掛載模式**:`docker pull / run` 改走 skopeo + umoci + chroot/proot,不經 dockerd(見下方「無掛載模式」章節)。
 
 
 ## 一鍵安裝
@@ -122,7 +122,7 @@ DSND_MOUNTLESS_ROOT=<dir>                 # 無掛載映像庫根目錄(默認 /
 ## 測試
 
 ```bash
-bash tests/run-tests.sh              # 單元測試(bash mini 框架,15 檔 422 斷言;單文件逾時自動標記 TIMEOUT)
+bash tests/run-tests.sh              # 單元測試(bash mini 框架,16 檔 507 斷言;單文件逾時自動標記 TIMEOUT)
 bash tests/run-tests.sh && shellcheck install.sh src/docker-nosystemd.sh
 bash tests/integration/test_install_debian.sh   # 需 root + 無 systemd 的 Debian
 ```
@@ -189,8 +189,20 @@ docker rmi nginx:alpine
 - 映像存放於 `/var/lib/dsnd-images/images/<映像名>/`(`/`、`:` 轉 `_`;OCI layout;`DSND_MOUNTLESS_ROOT` 可改);刪除語意(whiteout / 不透明目錄)、硬連結與 file capability xattr 由 umoci 正確還原
 - `docker run` 沿用上一節 `run` 子命令的全部選項與限制;另會套用映像的 `ENV` / `WORKDIR`(用戶 `-e` / `-w` 可覆蓋),並注入宿主 `/etc/resolv.conf`(保 DNS)與基本 `/dev` 節點(權限允許時)
 - `docker-nosystemd doctor` 顯示 `無掛載模式` 部署狀態;`docker-nosystemd pull / images / rmi` 為等效手動命令
-- **不支援**:`docker compose`、端口映射、網路隔離、`docker load`;`-v` 僅單向快照複製
+- **容器執行器**:`auto` 會實測 `proot` 與 `chroot` — 受限平台常連 `CAP_SYS_CHROOT` 都沒有(`chroot: Operation not permitted`),故優先 `proot`、其次 `chroot`;兩者皆不可用時 `install` 會警告且 `docker run` 直接要求 `apt-get install -y proot`(`DSND_EXECUTOR=proot|chroot` 可指定,`doctor` 的 `容器執行器` 欄顯示探測結果);套件庫的舊版 `proot`(5.1.x)沒有 `--kill-on-exit`,腳本會實測後自動省略
+- **不支援**:端口映射、網路隔離;`-v` 在 chroot 執行器為單向快照複製(啟動 copy-in、停止回寫),`proot` 可用時為真實 bind
 - 需要完整 Docker(含 compose)時,只能由宿主放寬:`docker run --privileged`,或 `--cap-add SYS_ADMIN --security-opt seccomp=unconfined`
+
+### docker 原本指令相容
+
+安裝後 `docker` 指令由包裝接管(真實 CLI 移至 `/usr/local/lib/docker-nosystemd/docker`;同一 shell 先前執行過 docker 者請先 `hash -r`),以下指令可直接使用:
+
+- 容器:`docker run/create/ps/rm/start/restart/kill/exec/inspect/logs/stop/top/cp/rename/wait/stats/pause/unpause/update/export`
+- 映像:`docker pull/images/rmi/tag/image inspect/image history/image prune/save/load`
+- 卷與系統:`docker volume create/ls/inspect/rm/prune`、`docker system df/prune`
+- compose 子集:`docker compose up -d`、`ps`、`logs`、`stop/start/restart/kill/rm`、`down [-v]`、`pull`(需 `jq` 與真實 compose 插件做設定正規化;不支援 `build`)
+
+不支援:端口映射(共用宿主網路,容器埠即宿主埠)、網路隔離、`--privileged` 等權限選項、`attach/commit/events`。`-v` 在 chroot 執行器為啟動時 copy-in、停止時回寫;裝了 `proot` 時自動改用真實 bind。若平台連 `chroot` 都禁止,請先 `apt-get install -y proot`(`install` 會把 proot 列為必要套件,`docker run` 也會明確提示)。
 
 ## 已知限制
 

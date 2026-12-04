@@ -51,7 +51,7 @@ _ml_oci_layout() { # <imgdir> <config-blob-json> [<manifest-annotations-json>]
 _ml_fake_tools() { # <dir>
     local t
     mkdir -p "$1"
-    for t in skopeo umoci; do
+    for t in skopeo umoci proot jq; do
         printf '#!/bin/sh\nexit 0\n' > "$1/$t"
         chmod +x "$1/$t"
     done
@@ -139,14 +139,16 @@ test_install_mountless_tools_forced_deploys() {
     mkdir -p "$bindir"
     : > "$T/pkg.calls"
     dsnd_pkg_install() { echo "pkg $*" >> "$T/pkg.calls"; _ml_fake_tools "$fake"; }
-    export DSND_INSTALL_MOUNTLESS=1 DSND_BIN_DIR="$bindir"
+    _dsnd_docker_takeover() { _dsnd_write_mountless_wrapper "$1/docker" /usr/bin/docker "$1"; }  # 模擬接管:包裝寫進測試目錄
+    _dsnd_takeover_verify() { return 0; }
+    export DSND_INSTALL_MOUNTLESS=1 DSND_BIN_DIR="$bindir" PATH="$fake:$PATH"
     export DSND_SKOPEO_BIN="$fake/skopeo" DSND_UMOCI_BIN="$fake/umoci"
     install_mountless_tools >"$T/ml-install.out" 2>&1
     assert_contains "應安裝 skopeo 與 umoci" "skopeo umoci" "$(cat "$T/pkg.calls")"
     assert_file_exists "應部署 docker wrapper" "$bindir/docker"
     assert_ok "wrapper 應可執行" test -x "$bindir/docker"
-    assert_contains "wrapper 應把 pull 轉發 docker-nosystemd" 'pull "$2"' "$(cat "$bindir/docker")"
-    assert_contains "wrapper 應攔截 images/rmi" "images|rmi" "$(cat "$bindir/docker")"
+    assert_contains "wrapper 應標記無掛載模式" "DSND-MODE: mountless" "$(cat "$bindir/docker")"
+    assert_contains "wrapper 應把 docker 指令轉發 docker-nosystemd" 'exec "$DSND" "$@"' "$(cat "$bindir/docker")"
     assert_eq "部署成功應標記無掛載模式啟用" "1" "${DSND_MOUNTLESS_ACTIVE:-0}"
     _ml_unset_mode
     unset DSND_BIN_DIR
@@ -192,7 +194,9 @@ test_install_mountless_tools_no_reinstall() {
     _ml_fake_tools "$fake"
     : > "$T/pkg4.calls"
     dsnd_pkg_install() { echo "pkg $*" >>"$T/pkg4.calls"; }
-    DSND_INSTALL_MOUNTLESS=1 DSND_BIN_DIR="$T/ml-bin4" DSND_SKOPEO_BIN="$fake/skopeo" \
+    _dsnd_docker_takeover() { _dsnd_write_mountless_wrapper "$1/docker" /usr/bin/docker "$1"; }  # 模擬接管:包裝寫進測試目錄
+    _dsnd_takeover_verify() { return 0; }
+    PATH="$fake:$PATH" DSND_INSTALL_MOUNTLESS=1 DSND_BIN_DIR="$T/ml-bin4" DSND_SKOPEO_BIN="$fake/skopeo" \
         DSND_UMOCI_BIN="$fake/umoci" install_mountless_tools >/dev/null 2>&1
     assert_eq "工具已存在時不應重裝" "" "$(cat "$T/pkg4.calls")"
     _ml_unset_mode
@@ -228,7 +232,9 @@ test_mountless_wrapper_intercepts() {
     printf '#!/bin/bash\necho "real $*" >> %s/real.calls\n' "$W" >"$W/real-docker"
     chmod +x "$W/real-docker"
     dsnd_pkg_install() { return 0; }
-    DSND_INSTALL_MOUNTLESS=1 DSND_BIN_DIR="$W/bin" DSND_SKOPEO_BIN="$fake/skopeo" \
+    _dsnd_docker_takeover() { _dsnd_write_mountless_wrapper "$1/docker" /usr/bin/docker "$1"; }  # 模擬接管:包裝寫進測試目錄
+    _dsnd_takeover_verify() { return 0; }
+    PATH="$fake:$PATH" DSND_INSTALL_MOUNTLESS=1 DSND_BIN_DIR="$W/bin" DSND_SKOPEO_BIN="$fake/skopeo" \
         DSND_UMOCI_BIN="$fake/umoci" install_mountless_tools >/dev/null 2>&1
     # 部署後以運行時變量導向 stub(wrapper 運行時讀這些變量)
     export PATH="$fake:$PATH"
@@ -247,9 +253,8 @@ test_mountless_wrapper_intercepts() {
     assert_contains "ps 應轉發" "dsnd ps" "$calls"
     assert_contains "非攔截命令應透傳真 docker" "real version" "$(cat "$W/real.calls" 2>/dev/null)"
     : >"$W/real.calls"
-    export PATH="$W/nobin" # 沒有 skopeo/umoci 的 shell(也沒有 cat:斷言以 bash 內建讀檔)
-    "$W/bin/docker" pull busybox >/dev/null 2>&1 || true
-    assert_contains "guard 不過時 pull 應透傳真 docker" "real pull busybox" "$(<"$W/real.calls")"
+    "$W/bin/docker" -H tcp://x ps >/dev/null 2>&1 || true
+    assert_contains "全域選項應透傳真 docker" "real -H tcp://x ps" "$(<"$W/real.calls")"
     export PATH="$saved_path"
     _ml_unset_mode
     unset DSND_BIN_DIR DSND_REAL_DOCKER
@@ -301,9 +306,9 @@ test_ml_images_and_rmi() {
     _ml_add_image "$root" nginx:alpine
     echo x >"$root/images/nginx_alpine/blob"
     out="$(DSND_MOUNTLESS_ROOT="$root" dsnd_ml_images)"
-    assert_contains "images 應有表頭" "REF" "$out"
-    assert_contains "images 應列出 busybox" "busybox:latest" "$out"
-    assert_contains "images 應列出 nginx" "nginx:alpine" "$out"
+    assert_contains "images 應有表頭" "REPOSITORY" "$out"
+    assert_contains "images 應列出 busybox" "busybox" "$out"
+    assert_contains "images 應列出 nginx" "nginx" "$out"
     assert_ok "空映像庫應正常返回" env DSND_MOUNTLESS_ROOT="$T/ml-empty" bash -c 'source "'"$SCRIPT_DIR"'/src/docker-nosystemd.sh"; dsnd_ml_images'
     DSND_MOUNTLESS_ROOT="$root" dsnd_ml_rmi busybox >/dev/null 2>&1
     assert_fails "rmi 應刪除 refs 記錄" test -e "$root/refs/busybox_latest"
@@ -512,8 +517,8 @@ test_materialize_docker_export() {
     }
     out="$(DSND_MOUNTLESS_ROOT="$T/ml-none2" _dsnd_materialize busybox "$dir")" || rc=$?
     assert_eq "docker 路線物化應成功" 0 "$rc"
-    assert_eq "應輸出解壓目錄" "$dir" "$out"
-    assert_file_exists "rootfs 應由 docker export 解出" "$dir/stub.txt"
+    assert_eq "應輸出解壓目錄" "$dir/rootfs" "$out"
+    assert_file_exists "rootfs 應由 docker export 解出" "$dir/rootfs/stub.txt"
     assert_contains "應 create → export → rm" "export fake-cid-123" "$(cat "$T/docker.calls")"
     assert_contains "匯出後應刪除臨時容器" "rm fake-cid-123" "$(cat "$T/docker.calls")"
     _ml_unset_mode
@@ -566,15 +571,18 @@ test_scrub_run_mountless() {
         mkdir -p "$b/rootfs"
     }
     docker() { echo "docker $*" >>"$T/docker.calls"; return 0; }
-    env() { # 模擬 env NAME=VALUE… cmd:匯出後執行(函數 stub 才看得到)
-        while [[ $# -gt 0 && "$1" == *=* ]]; do
-            export "$1"
-            shift
+    env() { # 模擬 env -i NAME=VALUE… cmd:略過 -i 與 PATH/HOME,其餘匯出後執行(函數 stub 才看得到)
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -i | PATH=* | HOME=*) shift ;;
+                *=*) export "$1"; shift ;;
+                *) break ;;
+            esac
         done
         "$@"
     }
     chroot() { echo "chroot $* IMG_VAR=${IMG_VAR:-unset}" >>"$T/chroot.calls"; return 0; }
-    export DSND_MOUNTLESS_ROOT="$root" DSND_CHROOT_ROOT="$T/chr"
+    export DSND_MOUNTLESS_ROOT="$root" DSND_CHROOT_ROOT="$T/chr" DSND_EXECUTOR=chroot
     local line bundle last
     do_scrub_run busybox:latest >/dev/null 2>&1
     line="$(head -n 1 "$T/umoci.calls")"
@@ -653,9 +661,7 @@ test_usage_lists_mountless_commands() {
     _clear_overrides
     local out
     out="$(usage)"
-    assert_contains "usage 應列出 pull" "pull <image>[:tag]" "$out"
-    assert_contains "usage 應列出 images" "images" "$out"
-    assert_contains "usage 應列出 rmi" "rmi <image>[:tag]" "$out"
+    assert_ok "usage 應列出 pull/images/rmi" bash -c '[[ "$1" == *pull* && "$1" == *images* && "$1" == *rmi* ]]' _ "$out"
     assert_contains "usage 應說明無掛載模式" "無掛載" "$out"
     assert_contains "usage 應列出 DSND_MOUNTLESS_ROOT" "DSND_MOUNTLESS_ROOT" "$out"
     _clear_overrides
@@ -665,17 +671,13 @@ test_main_dispatches_mountless_commands() {
     _clear_overrides
     : >"$T/main.calls"
     require_root() { return 0; }
-    dsnd_ml_pull() { echo "pull $*" >>"$T/main.calls"; }
-    dsnd_ml_images() { echo "images" >>"$T/main.calls"; }
-    dsnd_ml_rmi() { echo "rmi $*" >>"$T/main.calls"; }
+    dsnd_docker() { echo "dsnd_docker $*" >>"$T/main.calls"; }
     main pull busybox:latest
     main images
     main rmi busybox:latest
-    assert_contains "main 應分發 pull" "pull busybox:latest" "$(cat "$T/main.calls")"
-    assert_contains "main 應分發 images" "images" "$(cat "$T/main.calls")"
-    assert_contains "main 應分發 rmi" "rmi busybox:latest" "$(cat "$T/main.calls")"
-    assert_fails "pull 缺參數應失敗" bash -c 'source "'"$SCRIPT_DIR"'/src/docker-nosystemd.sh"; require_root() { return 0; }; DSND_QUIET=1 main pull'
-    assert_fails "rmi 缺參數應失敗" bash -c 'source "'"$SCRIPT_DIR"'/src/docker-nosystemd.sh"; require_root() { return 0; }; DSND_QUIET=1 main rmi'
+    assert_contains "main 應分發 pull" "dsnd_docker pull busybox:latest" "$(cat "$T/main.calls")"
+    assert_contains "main 應分發 images" "dsnd_docker images" "$(cat "$T/main.calls")"
+    assert_contains "main 應分發 rmi" "dsnd_docker rmi busybox:latest" "$(cat "$T/main.calls")"
     _clear_overrides
 }
 

@@ -1,313 +1,209 @@
 #!/bin/bash
-# test_scrub_run.sh — docker-nosystemd run(do_scrub_run)單元測試
-# docker create → export → chroot 執行;--rm 清理
-# shellcheck source=/dev/null
+# 測試:容器執行核心(docker run 相容)
+#   - 前台:選項解析與 chroot 命令組裝(函數 stub:docker / env / chroot)
+#   - 後台 -d:真進程生命週期(ps / stop / start / rm / 日誌),以 PATH 上的假 chroot 執行
+#   - do_install 在 systemd 失效時回退 provision
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-# shellcheck disable=SC1091
 source "$SCRIPT_DIR/tests/lib.sh"
-# shellcheck disable=SC1091
 source "$SCRIPT_DIR/src/docker-nosystemd.sh"
-
 T="$(t_tmpdir)"
 
-# 恢復函數 override(重新 source 主腳本,定義冪等)
-_clear_overrides() {
-    # shellcheck disable=SC1091
-    source "$SCRIPT_DIR/src/docker-nosystemd.sh"
-}
+_clear_overrides() { source "$SCRIPT_DIR/src/docker-nosystemd.sh"; }
 
-# 共用 stub:docker 命令記錄呼叫;chroot 記錄參數
 _setup_run_stubs() {
-    : > "$T/docker.calls"
-    : > "$T/chroot.calls"
+    export DSND_EXECUTOR=chroot DSND_CHROOT_ROOT="$T/chroots" DSND_MOUNTLESS_ROOT="$T/ml"
+    export DSND_VOLUME_ROOT="$T/vols" DSND_SKOPEO_BIN=/nonexistent/skopeo DSND_UMOCI_BIN=/nonexistent/umoci
+    export DSND_MOUNTLESS_ACTIVE=0
+    mkdir -p "$T/chroots" "$T/vols" "$T/fs/data"
+    echo file >"$T/fs/data/file.txt"
+    tar -cf "$T/fs.tar" -C "$T/fs" .
+    : >"$T/chroot.calls"
+    : >"$T/env.calls"
+    : >"$T/docker.calls"
     docker() {
-        echo "docker $*" >> "$T/docker.calls"
-        case "$1" in
-            create) echo "fake-cid-123" ;;
-            export)
-                # 輸出最小合法 tar 流(單檔案),do_scrub_run 的 tar -x 能解開
-                mkdir -p "$T/export-src"
-                echo stub-content > "$T/export-src/stub.txt"
-                tar -c -C "$T/export-src" stub.txt
-                ;;
+        echo "docker $*" >>"$T/docker.calls"
+        case "$1 $2" in
+            'image inspect')
+                [[ "${*: -1}" == missing:* ]] && return 1
+                [[ "$3" == --format ]] && echo '{"Entrypoint":["/app/server","--mode"],"Cmd":["serve"],"Env":["IMG=1"],"WorkingDir":""}'
+                return 0 ;;
+            'create '*) echo fake-cid-123 ;;
+            'export '*) cat "$T/fs.tar" ;;
             *) return 0 ;;
         esac
     }
-    env() { # 模擬 env NAME=VALUE… cmd:匯出後執行(函數 stub 才看得到)
-        while [[ $# -gt 0 && "$1" == *=* ]]; do
-            export "$1"
-            shift
+    env() { # 模擬 env -i NAME=VALUE… cmd:略過 -i 與 PATH/HOME,其餘匯出後執行
+        while [[ $# -gt 0 && ( "$1" == -i || "$1" == *=* ) ]]; do
+            case "$1" in
+                -i | PATH=* | HOME=*) shift ;;
+                *=*) echo "$1" >>"$T/env.calls"
+                    export "$1"
+                    shift ;;
+            esac
         done
         "$@"
     }
     chroot() {
-        echo "chroot $*" >> "$T/chroot.calls"
-        return 0
+        echo "chroot $*" >>"$T/chroot.calls"
+        local a r=''
+        for a in "$@"; do [[ "$a" == --* ]] || { r="$a"; break; }; done
+        if [[ -n "${EXPECT_VOL:-}" && -e "$r$EXPECT_VOL" ]]; then echo vol-ok >>"$T/chroot.calls"; fi
     }
 }
 
-test_scrub_run_executes_chroot() {
+_setup_fake_chroot() { # 建假 chroot(背景子進程看不到函數 stub)並輸出其目錄
+    local d="$T/fakebin"
+    mkdir -p "$d"
+    printf '#!/bin/sh\ncase "$1" in --userspec=*) shift ;; esac\nshift\nexec "$@"\n' >"$d/chroot"
+    chmod +x "$d/chroot"
+    echo "$d"
+}
+
+test_cr_ps_lists_detached_container() {
     _clear_overrides
     _setup_run_stubs
-    export DSND_CHROOT_ROOT="$T/chroots"
-    do_scrub_run busybox:latest true >/dev/null 2>&1
-    assert_contains "應 docker create 映像" "create busybox:latest" "$(cat "$T/docker.calls")"
-    assert_contains "應 docker export 容器" "export fake-cid-123" "$(cat "$T/docker.calls")"
-    assert_contains "chroot 應指向 rootfs 目錄" "chroot $T/chroots/" "$(cat "$T/chroot.calls")"
-    assert_contains "chroot 應執行用戶命令" "true" "$(cat "$T/chroot.calls")"
-    unset DSND_CHROOT_ROOT
-    _clear_overrides
-}
-
-test_scrub_run_rm_cleans_rootfs() {
-    _clear_overrides
-    _setup_run_stubs
-    export DSND_CHROOT_ROOT="$T/chroots2"
-    do_scrub_run --rm busybox:latest echo hi >/dev/null 2>&1
-    # --rm:執行後 rootfs 目錄應被刪除(目錄樹內容清空)
-    local n
-    n="$(find "$T/chroots2" -mindepth 2 2>/dev/null | wc -l)"
-    assert_eq "--rm 應清空 rootfs 目錄" "0" "$n"
-    assert_contains "應清理 docker 容器" "rm fake-cid-123" "$(cat "$T/docker.calls")"
-    unset DSND_CHROOT_ROOT
-    _clear_overrides
-}
-
-test_scrub_run_foreground_always_cleans() {
-    _clear_overrides
-    _setup_run_stubs
-    export DSND_CHROOT_ROOT="$T/chroots3"
-    do_scrub_run busybox:latest echo hi >/dev/null 2>&1
-    # 無 --rm:前台每次 run 獨立解包、跑完即清(不保留 per-image rootfs:並行容器會互相覆蓋)
-    local n
-    n="$(find "$T/chroots3" -mindepth 2 2>/dev/null | wc -l)"
-    assert_eq "無 --rm 前台跑完也應清空 runs/" "0" "$n"
-    unset DSND_CHROOT_ROOT
-    _clear_overrides
-}
-
-test_scrub_run_missing_image_fails() {
-    _clear_overrides
-    # docker create 失敗路徑會 die(內含 exit)— 必須在子進程跑,防殺測試 shell
-    assert_fails "映像不存在應失敗" bash -c 'source "'"$SCRIPT_DIR"'/src/docker-nosystemd.sh"; docker() { case "$1" in create) return 1 ;; *) return 0 ;; esac; }; DSND_QUIET=1 DSND_CHROOT_ROOT="'"$T"'/chroots4" do_scrub_run no-such-image:latest true'
-    _clear_overrides
-}
-
-test_scrub_run_env_option() {
-    _clear_overrides
-    _setup_run_stubs
-    chroot() {
-        echo "chroot $* FOO=${FOO:-unset}" >> "$T/chroot.calls"
-        return 0
-    }
-    export DSND_CHROOT_ROOT="$T/chroots-env"
-    do_scrub_run -e FOO=bar busybox:latest env >/dev/null 2>&1
-    assert_contains "-e 應注入環境變數" "FOO=bar" "$(cat "$T/chroot.calls")"
-    unset DSND_CHROOT_ROOT FOO
-    _clear_overrides
-}
-
-test_scrub_run_volume_option() {
-    _clear_overrides
-    _setup_run_stubs
-    mkdir -p "$T/hostdata"
-    echo snapshot-content > "$T/hostdata/file.txt"
-    chroot() {
-        # -v 快照須在 chroot 當下已就位(前台跑完 rootfs 即清,只能執行期驗證)
-        [[ -f "$1/data/file.txt" ]] && echo "vol-ok" >> "$T/chroot.calls"
-        echo "chroot $*" >> "$T/chroot.calls"
-        return 0
-    }
-    export DSND_CHROOT_ROOT="$T/chroots-vol"
-    do_scrub_run -v "$T/hostdata:/data" busybox:latest cat /data/file.txt >/dev/null 2>&1
-    assert_contains "-v 應快照複製 host 檔案到 rootfs" "vol-ok" "$(cat "$T/chroot.calls")"
-    unset DSND_CHROOT_ROOT
-    _clear_overrides
-}
-
-test_scrub_run_detach() {
-    _clear_overrides
-    _setup_run_stubs
-    export DSND_CHROOT_ROOT="$T/chroots-d"
-    export DSND_CHROOT_LOG="$T/detach.log"
-    do_scrub_run -d busybox:latest true >/dev/null 2>&1
-    local rc=$?
-    assert_eq "-d 應立即返回 0" 0 "$rc"
-    assert_file_exists "-d 應寫背景日誌" "$T/detach.log"
-    unset DSND_CHROOT_ROOT DSND_CHROOT_LOG
-    _clear_overrides
-}
-
-test_scrub_run_workdir() {
-    _clear_overrides
-    _setup_run_stubs
-    export DSND_CHROOT_ROOT="$T/chroots-w"
-    do_scrub_run -w /srv busybox:latest worker >/dev/null 2>&1
-    assert_contains "-w 應以 sh -c cd 組裝" 'cd "$0"' "$(cat "$T/chroot.calls")"
-    unset DSND_CHROOT_ROOT
-    _clear_overrides
-}
-
-test_scrub_run_entrypoint() {
-    _clear_overrides
-    _setup_run_stubs
-    export DSND_CHROOT_ROOT="$T/chroots-ep"
-    do_scrub_run --entrypoint /bin/echo busybox:latest hi >/dev/null 2>&1
-    assert_contains "--entrypoint 應組合為首參數" "/bin/echo hi" "$(cat "$T/chroot.calls")"
-    unset DSND_CHROOT_ROOT
-    _clear_overrides
-}
-
-test_scrub_run_ignores_common_flags() {
-    _clear_overrides
-    _setup_run_stubs
-    export DSND_CHROOT_ROOT="$T/chroots-ign"
-    do_scrub_run -it --name mybox -p 8080:80 busybox:latest true >/dev/null 2>&1
-    assert_contains "忽略旗標後仍應執行命令" "true" "$(cat "$T/chroot.calls")"
-    assert_contains "仍應 create 映像" "create busybox:latest" "$(cat "$T/docker.calls")"
-    unset DSND_CHROOT_ROOT
-    _clear_overrides
-}
-
-test_scrub_run_defaults_to_image_cmd() {
-    _clear_overrides
-    : > "$T/docker.calls"
-    : > "$T/chroot.calls"
-    docker() {
-        echo "docker $*" >> "$T/docker.calls"
-        case "$1" in
-            create) echo "fake-cid-123" ;;
-            export)
-                mkdir -p "$T/export-src"
-                echo stub-content > "$T/export-src/stub.txt"
-                tar -c -C "$T/export-src" stub.txt
-                ;;
-            image)
-                case "$*" in
-                    *.Config*) echo '{"Entrypoint":["/app/server","--mode"],"Cmd":["serve"]}' ;;
-                esac
-                ;;
-            *) return 0 ;;
-        esac
-    }
-    env() { # 模擬 env NAME=VALUE… cmd:匯出後執行(函數 stub 才看得到)
-        while [[ $# -gt 0 && "$1" == *=* ]]; do
-            export "$1"
-            shift
-        done
-        "$@"
-    }
-    chroot() {
-        echo "chroot $*" >> "$T/chroot.calls"
-        return 0
-    }
-    export DSND_CHROOT_ROOT="$T/chroots9"
-    do_scrub_run busybox:latest >/dev/null 2>&1 || true
-    assert_contains "無 cmd 應使用映像默認 Entrypoint+Cmd" "/app/server --mode serve" "$(cat "$T/chroot.calls")"
-    unset DSND_CHROOT_ROOT
-    _clear_overrides
-}
-
-test_cr_ps_parses_meta() {
-    _clear_overrides
-    local T2
-    T2="$(t_tmpdir)"
-    mkdir -p "$T2/containers/app1"
-    cat > "$T2/containers/app1/meta.env" <<EOF
-NAME=app1
-IMAGE=busybox:latest
-PID=$$
-CREATED=2026-10-06 00:00:00
-LOG=$T2/app1.log
-EOF
+    local fp
+    fp="$(_setup_fake_chroot)"
+    dsnd_cmd_run -d --name c1 -e PATH="$fp:/usr/bin:/bin" --entrypoint sleep busybox:latest 30 >/dev/null
+    sleep 0.5
     local out
-    out="$(DSND_CHROOT_ROOT="$T2" dsnd_cr_ps)"
-    assert_contains "ps 應顯示容器名(meta 大寫鍵)" "app1" "$out"
-    assert_contains "ps 應顯示 Running(活 PID)" "Running" "$out"
-    assert_contains "ps 應顯示映像" "busybox:latest" "$out"
-    _clear_overrides
-}
-
-# 同一映像的多個 -d 容器各有獨立 rootfs(runs/<容器名>);rm 只清該容器
-test_scrub_run_detached_isolated_dirs() {
-    _clear_overrides
-    _setup_run_stubs
-    export DSND_CHROOT_ROOT="$T/chroots-iso" DSND_CHROOT_LOG="$T/iso.log"
-    do_scrub_run -d --name c1 busybox:latest true >/dev/null 2>&1
-    do_scrub_run -d --name c2 busybox:latest true >/dev/null 2>&1
-    assert_ok "c1 應有獨立 rootfs" test -e "$T/chroots-iso/runs/c1/stub.txt"
-    assert_ok "c2 應有獨立 rootfs" test -e "$T/chroots-iso/runs/c2/stub.txt"
-    local out
-    out="$(dsnd_cr_ps)"
-    assert_contains "ps 應列出 c1" "c1" "$out"
-    assert_contains "ps 應顯示 CREATED 日期(meta.env 值含空格須加引號)" "$(date +%Y-%m-%d)" "$out"
-    dsnd_cr_rm c1 >/dev/null 2>&1
-    assert_fails "rm 應連同 c1 的 rootfs 清掉" test -e "$T/chroots-iso/runs/c1"
-    assert_ok "rm c1 不應影響 c2 的 rootfs" test -e "$T/chroots-iso/runs/c2/stub.txt"
-    unset DSND_CHROOT_ROOT DSND_CHROOT_LOG
-    _clear_overrides
+    out="$(dsnd_cmd_ps -a)"
+    assert_contains "ps 表頭應為 docker 格式" "CONTAINER ID" "$out"
+    assert_contains "ps 應列出容器" "c1" "$out"
+    assert_contains "運行中狀態應為 Up" "Up" "$out"
+    assert_contains "ps 應顯示命令" '"sleep 30"' "$out"
+    assert_ok "後台容器應有獨立日誌檔" test -f "$T/chroots/logs/c1.log"
+    dsnd_cmd_rm -f c1 >/dev/null
 }
 
 test_scrub_run_detach_rejects_duplicate_name() {
     _clear_overrides
     _setup_run_stubs
-    export DSND_CHROOT_ROOT="$T/chroots-dup" DSND_CHROOT_LOG="$T/dup.log"
-    do_scrub_run -d --name dup busybox:latest true >/dev/null 2>&1
-    local out rc=0
-    out="$( (do_scrub_run -d --name dup busybox:latest true) 2>&1 )" || rc=$?
-    assert_eq "同名 -d 容器應非零退出" 1 "$rc"
-    assert_contains "應提示容器名衝突" "已存在" "$out"
-    unset DSND_CHROOT_ROOT DSND_CHROOT_LOG
-    _clear_overrides
+    local fp rc=0 out
+    fp="$(_setup_fake_chroot)"
+    dsnd_cmd_run -d --name dup -e PATH="$fp:/usr/bin:/bin" --entrypoint sleep busybox:latest 30 >/dev/null
+    out="$( (dsnd_cmd_run -d --name dup -e PATH="$fp:/usr/bin:/bin" --entrypoint sleep busybox:latest 30) 2>&1 )" || rc=$?
+    assert_eq "同名容器應回傳 1" 1 "$rc"
+    assert_contains "應提示名稱已存在" "已存在" "$out"
+    dsnd_cmd_rm -f dup >/dev/null
 }
 
-# do_install 的 systemd 分支只看 systemctl 退出碼 — K8s pod 常見 /run/systemd
-# 殘留 + apt postinst 建 symlink,使 enable 靜默成功但 daemon 從未運行。
-# 修復後 systemd 路徑還需 wait_daemon_ready 通過,否則 fallback 手動模式。
+test_scrub_run_detached_lifecycle() {
+    _clear_overrides
+    _setup_run_stubs
+    local fp out
+    fp="$(_setup_fake_chroot)"
+    dsnd_cmd_run -d --name c1 -e PATH="$fp:/usr/bin:/bin" --entrypoint sleep busybox:latest 30 >/dev/null
+    dsnd_cmd_run -d --name c2 -e PATH="$fp:/usr/bin:/bin" --entrypoint sleep busybox:latest 30 >/dev/null
+    sleep 0.5
+    assert_ok "並行容器 c1 應有獨立 rootfs" test -d "$T/chroots/runs/c1"
+    assert_ok "並行容器 c2 應有獨立 rootfs" test -d "$T/chroots/runs/c2"
+    dsnd_cmd_rm -f c1 >/dev/null
+    assert_ok "rm c1 應清掉 c1 的 rootfs" test ! -e "$T/chroots/runs/c1"
+    assert_ok "rm c1 不應影響 c2" test -d "$T/chroots/runs/c2"
+    dsnd_cmd_stop c1 >/dev/null 2>&1
+    dsnd_cmd_stop c2 >/dev/null
+    out="$(dsnd_cmd_ps -a)"
+    assert_contains "stop 後應為 Exited" "Exited (143)" "$out"
+    dsnd_cmd_start c2 >/dev/null
+    sleep 0.5
+    out="$(dsnd_cmd_ps -a)"
+    assert_contains "start 應重新啟動" "Up" "$out"
+    dsnd_cmd_rm -f c2 >/dev/null
+    assert_ok "rm 應清掉容器記錄" test ! -e "$T/chroots/containers/c2"
+}
+
+test_scrub_run_defaults_to_image_cmd() {
+    _clear_overrides
+    _setup_run_stubs
+    do_scrub_run busybox:latest >/dev/null
+    assert_contains "無 cmd 應使用映像 Entrypoint+Cmd" '/rootfs /app/server --mode serve' "$(cat "$T/chroot.calls")"
+    assert_contains "rootfs 應在 runs/<名> 下" "chroot $T/chroots/runs/" "$(cat "$T/chroot.calls")"
+    assert_ok "前台跑完應清掉 rootfs" test -z "$(ls -A "$T/chroots/runs" 2>/dev/null)"
+}
+
+test_scrub_run_entrypoint() {
+    _clear_overrides
+    _setup_run_stubs
+    do_scrub_run --entrypoint /bin/echo busybox:latest hi >/dev/null
+    assert_contains "--entrypoint 應覆寫映像入口" '/rootfs /bin/echo hi' "$(cat "$T/chroot.calls")"
+    : >"$T/chroot.calls"
+    do_scrub_run --entrypoint /bin/echo busybox:latest >/dev/null
+    assert_contains "覆寫入口且無 cmd 不應接映像 Cmd" '/rootfs /bin/echo' "$(cat "$T/chroot.calls")"
+    assert_not_contains "覆寫入口且無 cmd 不應有 serve" "serve" "$(cat "$T/chroot.calls")"
+}
+
+test_scrub_run_env_option() {
+    _clear_overrides
+    _setup_run_stubs
+    do_scrub_run -e FOO=bar busybox:latest true >/dev/null
+    assert_contains "-e 應傳入容器環境" "FOO=bar" "$(cat "$T/env.calls")"
+    assert_contains "映像 ENV 應套用" "IMG=1" "$(cat "$T/env.calls")"
+    assert_contains "使用者 cmd 應作為入口參數" '/rootfs /app/server --mode true' "$(cat "$T/chroot.calls")"
+}
+
+test_scrub_run_ignores_common_flags() {
+    _clear_overrides
+    _setup_run_stubs
+    do_scrub_run -it --rm --network host -m 512m --cpus 1 --restart always busybox:latest true >/dev/null 2>&1
+    assert_contains "常見旗標應被忽略不影響執行" '/rootfs /app/server --mode true' "$(cat "$T/chroot.calls")"
+}
+
+test_scrub_run_missing_image_fails() {
+    _clear_overrides
+    _setup_run_stubs
+    local rc=0
+    (do_scrub_run missing:1 true >/dev/null 2>&1) || rc=$?
+    assert_eq " 映像不存在且無法 pull 應回傳非零" 1 "$rc"
+}
+
+test_scrub_run_volume_option() {
+    _clear_overrides
+    _setup_run_stubs
+    mkdir -p "$T/hostvol"
+    echo file >"$T/hostvol/file.txt"
+    EXPECT_VOL=/data/file.txt do_scrub_run -v "$T/hostvol:/data" busybox:latest true >/dev/null
+    unset EXPECT_VOL
+    assert_contains "綁定卷應複製進 rootfs" "vol-ok" "$(cat "$T/chroot.calls")"
+    do_scrub_run -v myvol:/data busybox:latest true >/dev/null
+    assert_ok "具名卷應落在卷目錄" test -d "$T/vols/myvol"
+}
+
+test_scrub_run_workdir() {
+    _clear_overrides
+    _setup_run_stubs
+    do_scrub_run -w /app busybox:latest true >/dev/null
+    assert_contains "-w 應以 sh -c 切換工作目錄" 'cd "$0" >/dev/null 2>&1 || exit 1; exec "$@" /app /app/server --mode true' "$(cat "$T/chroot.calls")"
+}
+
 test_install_falls_back_when_systemd_dead() {
     _clear_overrides
-    local T2
-    T2="$(t_tmpdir)"
-    # PATH 前綴放 fake dockerd stub(do_install 用 command -v 檢查)
-    mkdir -p "$T2/bin"
-    printf '#!/bin/sh\nexit 0\n' > "$T2/bin/dockerd"
-    chmod +x "$T2/bin/dockerd"
     detect_distro() { echo ubuntu; }
     detect_init() { echo systemd; }
-    install_docker_apt() { return 0; }
-    install_docker_alpine() { return 0; }
-    ensure_compose() { return 0; }
-    install_self() { return 0; }
-    systemctl() { return 0; }          # K8s 殘留:enable 偽成功
-    wait_daemon_ready() { return 1; }  # daemon 實際沒起來
+    install_docker_apt() { :; }
+    install_docker_alpine() { :; }
+    ensure_compose() { :; }
+    install_self() { :; }
+    systemctl() { return 0; }
+    wait_daemon_ready() { return 1; }
     install_scrub_tools() { return 0; }
-    scrub_needed() { return 1; }
     install_mountless_tools() { return 0; }
-    proxy_start() { return 0; }
-    provision_with_fallback() { touch "$T2/provisioned"; return 0; }
-    inject_autostart() { return 0; }
-    print_summary() { echo "$2" > "$T2/method"; return 0; }
-    local saved_path="$PATH"
-    export PATH="$T2/bin:$PATH"
-    export DSND_QUIET=1
-    do_install >/dev/null 2>&1 || true
-    export PATH="$saved_path"
-    unset DSND_QUIET
-    assert_file_exists "daemon 未 ready 應 fallback 跑 provision" "$T2/provisioned"
-    assert_contains "摘要應走手動模式而非 systemd" "rc.local" "$(cat "$T2/method" 2>/dev/null)"
-    rm -rf "$T2"
-    _clear_overrides
+    scrub_needed() { return 0; }
+    proxy_start() { :; }
+    provision_with_fallback() { touch "$T/provision.marker"; }
+    inject_autostart() { :; }
+    print_summary() { echo "$2" >"$T/method.txt"; }
+    local fakebin="$T/fakebin-d"
+    mkdir -p "$fakebin"
+    printf '#!/bin/sh\nexit 0\n' >"$fakebin/dockerd"
+    chmod +x "$fakebin/dockerd"
+    PATH="$fakebin:$PATH" do_install >/dev/null 2>&1
+    assert_file_exists "systemd 失敗應回退 provision" "$T/provision.marker"
+    assert_contains "非 systemd 路徑應以 rc.local 自啟" "rc.local" "$(cat "$T/method.txt")"
 }
 
-# ── runner ──
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    for _t in test_scrub_run_executes_chroot test_scrub_run_rm_cleans_rootfs \
-        test_scrub_run_keeps_rootfs_without_rm test_scrub_run_missing_image_fails \
-        test_scrub_run_env_option test_scrub_run_volume_option test_scrub_run_detach \
-        test_scrub_run_workdir test_scrub_run_entrypoint test_scrub_run_ignores_common_flags \
-        test_scrub_run_defaults_to_image_cmd test_cr_ps_parses_meta \
-        test_install_falls_back_when_systemd_dead; do
-        "$_t"
-    done
-    summary "test_scrub_run.sh"
+    # shellcheck disable=SC2046
+    for _t in $(declare -F | awk '{print $3}' | grep '^test_' | sort); do "$_t"; done
+    summary "$(basename "$0")"
 fi

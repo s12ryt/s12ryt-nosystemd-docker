@@ -12,23 +12,26 @@
 #   - 冪等自啟動配置:/etc/rc.local + /etc/profile.d/
 #   - 有 systemd 的機器自動退回 systemctl enable --now docker
 #   - 無掛載模式:無 CAP_SYS_ADMIN 且無 user namespace 的容器(dockerd 層存儲必死)
-#     自動改走 skopeo + umoci + chroot,讓 docker pull / run 可用(不支援 compose)
+#     自動接管 docker 指令,改走 skopeo + umoci + chroot/proot:pull/run/ps/stop/logs/images/volume
+#     與 compose up -d 等子集可直接使用(不支援端口映射/網路隔離)
 #
 # 功能索引(實現位置,依檔案順序;新增函數後重算行號):
-#   環境偵測(detect_distro detect_init) L85-126
-#   daemon.json 生成與日誌降級分析(build_daemon_json write_daemon_config analyze_log_hint dump_log_tail) L132-195
-#   能力探測與網路模式判定(probe_iptables_ok probe_overlay_mount_ok probe_unshare_mount_ok probe_unshare_userns_ok probe_userns_range_map_ok next_net_mode) L199-328
-#   dockerd 啟停(is_running wait_daemon_ready launch_dockerd_userns_range do_start do_stop do_restart do_status do_logs) L332-494
-#   開機自啟(render_autostart_snippet inject_autostart) L498-548
-#   Docker 安裝(require_root setup_docker_apt_repo ensure_free_space install_docker_apt install_docker_alpine ensure_compose install_self) L552-683
-#   模式判定(scrub_needed mountless_needed) L687-696
-#   scrub proxy(proxy_pidfile proxy_running proxy_start proxy_stop) L702-746
-#   共用工具(dsnd_pkg_install _dsnd_goarch _dsnd_ref_norm _dsnd_img_safe _dsnd_tpl_fill _dsnd_write_docker_wrapper) L749-840
-#   映像清洗(install_scrub_tools do_scrub_pull) L847-913
-#   chroot 容器執行(do_scrub_run dsnd_cr_ps dsnd_cr_stop dsnd_cr_rm dsnd_cr_logs) L954-1167
-#   無掛載模式(install_mountless_tools dsnd_ml_pull dsnd_ml_images dsnd_ml_rmi _dsnd_materialize _dsnd_inject_runtime_files) L1185-1406
-#   安裝編排(provision_with_fallback do_install) L1409-1532
-#   摘要 / 診斷 / 用法 / 入口(print_summary do_doctor usage main) L1534-1808
+#   環境偵測(detect_distro / detect_init) L91-132
+#   daemon.json 生成與日誌降級分析(build_daemon_json / write_daemon_config / analyze_log_hint) L138-201
+#   能力探測與網路模式判定(probe_overlay_mount_ok / probe_unshare_mount_ok / probe_unshare_userns_ok) L205-334
+#   dockerd 啟停(do_start / do_stop / do_status / do_logs) L338-502
+#   開機自啟(render_autostart_snippet / inject_autostart) L506-556
+#   Docker 安裝(install_docker_apt / install_docker_alpine / ensure_compose / install_self) L560-691
+#   模式判定(scrub_needed / mountless_needed) L695-704
+#   scrub proxy(proxy_start / proxy_stop) L710-754
+#   共用工具(dsnd_pkg_install / _dsnd_goarch / _dsnd_ref_norm / _dsnd_img_safe / _dsnd_tpl_fill) L757-848
+#   映像清洗(install_scrub_tools / do_scrub_pull / _dsnd_json_arr_to_args) L855-953
+#   容器執行核心(docker run 相容)(_dsnd_run_parse / _dsnd_run_prepare / dsnd_cmd_run / dsnd_cmd_ps / dsnd_cmd_exec) L963-2354
+#   docker 指令接管與無掛載映像庫(_dsnd_docker_takeover / dsnd_ml_pull / dsnd_cmd_images / dsnd_cmd_rmi) L2350-2919
+#   JSON 與映像工具(_dsnd_json_field / _dsnd_oci_config / _dsnd_load_image_config / _dsnd_materialize) L2898-3065
+#   執行期檔案 / 卷 / system / compose / 總分派(dsnd_docker_volume / dsnd_compose / dsnd_docker) L3037-3674
+#   安裝編排(provision_with_fallback / do_install) L3677-3800
+#   摘要 / 診斷 / 用法 / 入口(print_summary / do_doctor / usage / main) L3802-4087
 #
 # 用法:
 #   sudo ./docker-nosystemd.sh install          # 一鍵安裝 + 配置 + 啟動
@@ -67,6 +70,9 @@ set -u
 # DSND_INSTALL_MOUNTLESS =1 強制部署無掛載模式(默認僅「無 CAP_SYS_ADMIN 且無 userns」環境自動部署)
 # DSND_MOUNTLESS_ROOT  無掛載映像庫根目錄(默認 /var/lib/dsnd-images)
 # DSND_UMOCI_BIN       無掛載模式用 umoci 命令(默認 umoci)
+# DSND_EXECUTOR      auto|chroot|proot    無掛載容器執行器(默認 auto)
+# DSND_VOLUME_ROOT   具名卷根目錄          (默認 /var/lib/dsnd-volumes)
+# DSND_REAL_DOCKER_HOME  被接管的真實 docker CLI 目錄(默認 /usr/local/lib/docker-nosystemd)
 # DSND_RESOLV_CONF     注入容器的 resolv.conf 來源(默認 /etc/resolv.conf)
 
 AUTOSTART_BEGIN="# BEGIN docker-nosystemd autostart"
@@ -424,6 +430,8 @@ do_start() {
                 [[ -z "${DSND_QUIET:-}" ]] && log "scrub proxy 已啟動(docker pull 將自動清洗)"
             fi
         fi
+        # 無掛載模式自癒:包裝在位才做(套件升級換回真實 CLI 時重新接管;重放 --restart 容器)
+        _dsnd_start_hooks || true
         return 0
     fi
     if is_running; then
@@ -944,227 +952,1396 @@ _dsnd_json_arr_to_args() { # <[ ... ]>
     return 0
 }
 
-# scrub-run:docker create → export 解出 → chroot 執行(「窮人容器」)
-# 適用:沙箱連 OCI runtime rootless 都焊死(cgroup ro + mount seccomp)、
-# 但 chroot 可用的環境(如 K8s unprivileged pod)。無 ns/cgroup 隔離,
-# 無 /proc — busybox/腳本/靜態服務可用;讀 /proc 的複雜應用不行。
-# 支援 docker run 常用選項:-d/-e/--name/-v(快照複製)/-w/--entrypoint/--rm;
-# -i/-t/--network/--user/-p 等語義上無意義或天然成立者靜默忽略。
-# 鉤子:DSND_DOCKER_BIN / DSND_CHROOT_ROOT(默認 /var/lib/dsnd-chroot)/ DSND_CHROOT_LOG
-do_scrub_run() {
-    local rm_flag=0 detach=0 workdir="" entrypoint="" name=""
-    local -a envs=() vols=()
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --rm) rm_flag=1; shift ;;
-            -d|--detach) detach=1; shift ;;
-            -i|-t|-it|--interactive|--tty) shift ;; # stdio 已繼承
-            -e|--env) [[ $# -ge 2 ]] || die "-e 缺少值"; envs+=("$2"); shift 2 ;;
-            -e=*|--env=*) envs+=("${1#*=}"); shift ;;
-            --name) [[ $# -ge 2 ]] || die "--name 缺少值"; name="$2"; shift 2 ;;
-            --name=*) name="${1#*=}"; shift ;;
-            -v|--volume) [[ $# -ge 2 ]] || die "-v 缺少值"; vols+=("$2"); shift 2 ;;
-            -v=*|--volume=*) vols+=("${1#*=}"); shift ;;
-            -p|--publish) shift 2 ;; -p=*|--publish=*) shift ;;
-            -w|--workdir) [[ $# -ge 2 ]] || die "-w 缺少值"; workdir="$2"; shift 2 ;;
-            -w=*|--workdir=*) workdir="${1#*=}"; shift ;;
-            --entrypoint) [[ $# -ge 2 ]] || die "--entrypoint 缺少值"; entrypoint="$2"; shift 2 ;;
-            --entrypoint=*) entrypoint="${1#*=}"; shift ;;
-            -u|--user|--network|--net|--restart|-m|--memory|--cpus|--hostname|-h)
-                shift 2 ;;
-            --user=*|--network=*|--net=*|--restart=*|--memory=*|--cpus=*|--hostname=*)
-                shift ;;
-            -*) warn "run:忽略不支援的選項:$1"; shift ;;
-            *) break ;;
+# ═════════════════════ 容器執行核心(docker run 相容)═════════════════════
+# 無掛載模式的容器 = umoci 解包的 rootfs + chroot / proot 執行。狀態目錄:
+#   $DSND_CHROOT_ROOT/containers/<name>/meta.env(M_* 變數,可直接 source)與 exit(退出記錄)
+#   $DSND_CHROOT_ROOT/runs/<name>/rootfs(proot)或 runs/<name>(chroot)
+#   $DSND_CHROOT_ROOT/logs/<name>.log
+# 背景 -d 以 setsid 獨立進程組啟動;stop/kill 對整組送信號;waiter 記錄退出碼後清組。
+# 鉤子:DSND_CHROOT_ROOT / DSND_VOLUME_ROOT / DSND_EXECUTOR(proot|chroot|auto)/ DSND_DOCKER_BIN
+
+_dsnd_cbase() { echo "${DSND_CHROOT_ROOT:-/var/lib/dsnd-chroot}"; }
+_dsnd_volroot() { echo "${DSND_VOLUME_ROOT:-/var/lib/dsnd-volumes}"; }
+_dsnd_now() { echo "${EPOCHSECONDS:-$(date +%s)}"; }
+
+# 背景 waiter:容器命令結束後記錄「退出碼 時間」,再清掉同組殘餘進程。
+# trap 改寫而非忽略:被忽略的信號會被子女繼承,容器就收不到 TERM。
+# shellcheck disable=SC2034
+read -r -d '' _DSND_WAITER <<'WAITER' || true
+trap ':' TERM INT HUP
+"$@" & c=$!
+while :; do wait "$c"; rc=$?; if ((rc > 128)) && kill -0 "$c" 2>/dev/null; then continue; fi; break; done
+printf '%s %s\n' "$rc" "$EPOCHSECONDS" > "$DSND_CR_EXIT" 2>/dev/null
+kill -KILL -- "-$$" 2>/dev/null
+exit 0
+WAITER
+
+_dsnd_real_cli() { # 真實 docker CLI 路徑:接管後在 $home/docker;否則 PATH 上第一個非包裝
+    local home="${DSND_REAL_DOCKER_HOME:-/usr/local/lib/docker-nosystemd}" d p
+    [[ -n "${DSND_REAL_CLI:-}" ]] || {
+        if [[ -x "$home/docker" ]]; then
+            DSND_REAL_CLI="$home/docker"
+        else
+            local -a _dirs=()
+            IFS=':' read -r -a _dirs <<< "$PATH"
+            for d in "${_dirs[@]}"; do
+                [[ "$d" == "${DSND_BIN_DIR:-/usr/local/bin}" ]] && continue
+                p="$d/docker"
+                if [[ -f "$p" && -x "$p" ]] && ! grep -qs 'BEGIN docker-nosystemd' "$p"; then
+                    DSND_REAL_CLI="$p"
+                    break
+                fi
+            done
+        fi
+        DSND_REAL_CLI="${DSND_REAL_CLI:-}"
+    }
+    [[ -n "$DSND_REAL_CLI" ]] || { echo "[docker-nosystemd] 錯誤: 找不到真實 docker CLI(尚未接管或已被移除)" >&2; return 1; }
+    echo "$DSND_REAL_CLI"
+}
+
+_dsnd_exec_real() { # <docker 參數…> — 交給真實 CLI
+    local real
+    real="$(_dsnd_real_cli)" || return 127
+    exec "$real" "$@"
+}
+
+_dsnd_ago() { # <epoch> — docker 式相對時間
+    local d
+    d=$((${EPOCHSECONDS:-$(date +%s)} - $1))
+    if ((d < 1)); then echo "Less than a second"
+    elif ((d < 60)); then echo "$d seconds"
+    elif ((d < 120)); then echo "About a minute"
+    elif ((d < 3600)); then echo "$((d / 60)) minutes"
+    elif ((d < 7200)); then echo "About an hour"
+    elif ((d < 86400)); then echo "$((d / 3600)) hours"
+    elif ((d < 172800)); then echo "About a day"
+    elif ((d < 604800)); then echo "$((d / 86400)) days"
+    elif ((d < 1209600)); then echo "About a week"
+    elif ((d < 2592000)); then echo "$((d / 604800)) weeks"
+    elif ((d < 5184000)); then echo "About a month"
+    elif ((d < 31536000)); then echo "$((d / 2592000)) months"
+    elif ((d < 63072000)); then echo "About a year"
+    else echo "$((d / 31536000)) years"; fi
+}
+
+_dsnd_iso() { # <epoch> — RFC3339 UTC
+    date -u -d "@$1" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -r "$1" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "1970-01-01T00:00:00Z"
+}
+
+_dsnd_epoch() { # <RFC3339 時間> — epoch;解析失敗回 0
+    date -u -d "$1" +%s 2>/dev/null || echo 0
+}
+
+_dsnd_json_str() { # <字串> — JSON 字串字面值(含引號)
+    local s="${1//\\/\\\\}" o='"' ch i
+    s="${s//\"/\\\"}"
+    for ((i = 0; i < ${#s}; i++)); do
+        ch="${s:i:1}"
+        case "$ch" in
+            $'\n') o+='\n' ;;
+            $'\r') o+='\r' ;;
+            $'\t') o+='\t' ;;
+            *) o+="$ch" ;;
         esac
     done
-    local image="${1:?用法:docker-nosystemd run [docker-run 選項] <image> [cmd [args...]]}"
-    shift
-    local -a cmd=()
-    [[ $# -gt 0 ]] && cmd=("$@")
-    local dockerbin="${DSND_DOCKER_BIN:-docker}"
-    # 映像 config:ENTRYPOINT/CMD(docker 語義的默認命令)、ENV、WORKDIR(未給 -w 時)
-    local -a img_ep=() img_cmd=() img_env=()
-    local img_wd=""
-    _dsnd_load_image_config "$image" img_ep img_cmd img_env img_wd
-    if [[ -n "$entrypoint" ]]; then
-        # --entrypoint 覆寫:entrypoint + (用戶 cmd 或映像 CMD)
-        [[ ${#cmd[@]} -eq 0 ]] && cmd=("${img_cmd[@]}")
-        cmd=("$entrypoint" "${cmd[@]}")
-    elif [[ ${#cmd[@]} -eq 0 ]]; then
-        cmd=("${img_ep[@]}" "${img_cmd[@]}")
-    elif [[ ${#img_ep[@]} -gt 0 ]]; then
-        # 用戶命令作為映像 ENTRYPOINT 的參數(docker 語義)
-        cmd=("${img_ep[@]}" "${cmd[@]}")
-    fi
-    [[ ${#cmd[@]} -gt 0 ]] || die "未指定要執行的命令,且映像無默認 CMD(用法:docker-nosystemd run [選項] <image> [cmd...])"
-    local base="${DSND_CHROOT_ROOT:-/var/lib/dsnd-chroot}"
-    # 每次執行獨立 rootfs 目錄(-d:runs/<容器名>;前台:runs/run-<pid>-<rand>):
-    # 同映像並行容器互不覆蓋;-d 容器由 rm 清理,前台跑完即清
-    local dir rootfs="" crdir=""
-    if [[ $detach -eq 1 ]]; then
-        [[ -z "$name" ]] && name="dsnd-$(date +%s)-$RANDOM"
-        [[ ! -e "$base/containers/$name" ]] || die "容器名已存在:$name(以 docker rm $name 刪除後重試)"
-        dir="$base/runs/$name"
-    else
-        dir="$base/runs/run-$$-$RANDOM"
-    fi
-    if ! rootfs="$(_dsnd_materialize "$image" "$dir")"; then
-        die "無法取得映像 rootfs:$image(請先 docker pull;若 pull 亦失敗,此環境需宿主以特權模式運行容器)"
-    fi
-    _dsnd_inject_runtime_files "$rootfs"
-    # -v 快照複製(chroot 無法共享掛載:單向副本,容器內修改不回寫)
-    local vol hpath cpath
-    for vol in "${vols[@]}"; do
-        hpath="${vol%%:*}"; cpath="${vol#*:}"
-        if [[ -z "$hpath" || -z "$cpath" || "$cpath" != /* ]]; then
-            warn "忽略無效 -v:$vol(格式 HOST:CONT,CONT 需絕對路徑)"
-            continue
-        fi
-        if [[ -e "$hpath" ]]; then
-            mkdir -p "$rootfs$cpath"
-            cp -a "$hpath"/. "$rootfs$cpath"/ 2>/dev/null || warn "-v 快照複製失敗:$vol"
-            log "-v $vol:已快照複製(單向副本)"
-        else
-            mkdir -p "$hpath" "$rootfs$cpath"
-            log "-v $vol:宿主路徑不存在,已建立空目錄"
-        fi
+    printf '%s"\n' "$o"
+}
+
+_dsnd_json_arr() { # <項目…> — JSON 陣列(各項以字串處理)
+    local o='[' f=0 x
+    for x in "$@"; do
+        ((f)) && o+=','
+        o+="$(_dsnd_json_str "$x")"
+        f=1
     done
-    # 容器環境變量:映像 ENV 先、用戶 -e 後(可覆蓋);經 env 傳入 chroot,
-    # 不污染外層腳本(映像 PATH 可能使 chroot/nohup 找不到)
-    local -a child_env=("${img_env[@]}" "${envs[@]}")
-    # 容器註冊(-d 持久容器供 ps/stop/rm/logs 管理;前台跑完即清)
-    if [[ $detach -eq 1 ]]; then
-        crdir="$base/containers/$name"
-        mkdir -p "$crdir"
+    printf '%s]\n' "$o"
+}
+
+_dsnd_human_kb() { # <KB> — docker 風格大小
+    if (( $1 < 1024)); then echo "$1kB"
+    elif (( $1 < 1048576)); then echo "$(( $1 / 1024)).$(( ($1 % 1024) * 10 / 1024))MB"
+    else echo "$(( $1 / 1048576)).$(( ($1 % 1048576) * 10 / 1048576))GB"; fi
+}
+
+_dsnd_print_table() { # <表頭欄位…>;stdin = 資料列(TAB 分隔)
+    { printf '%s\n' "$(IFS=$'\t'; echo "$*")"; cat; } | _dsnd_table_tab
+}
+
+# docker --format 的 Go template → jq 運算式。支援:字面文字、{{.}}、{{.A.B}}、{{json .X}}、
+# {{println .X}}、{{range .X}}…{{end}}、{{if .X}}…{{else}}…{{end}}、{{- -}} 修剪;其餘回傳 1。
+_dsnd_tpl_expr() { # <template 片段> — 輸出等價 jq 字串運算式
+    local t="$1" out='' chunk act field inner els rest
+    local open='{{' close='}}'
+    while [[ "$t" == *"$open"* ]]; do
+        chunk="${t%%"$open"*}"
+        t="${t#*"$open"}"
+        if [[ "$t" != *"$close"* ]]; then out+="$(_dsnd_json_str "$chunk")+"; t="$open$t"; break; fi
+        act="${t%%"$close"*}"
+        t="${t#*"$close"}"
+        if [[ "$act" == -* ]]; then chunk="${chunk%"${chunk##*[![:space:]]}"}"; act="${act#-}"; fi
+        if [[ "$act" == *- ]]; then act="${act%-}"; t="${t#"${t%%[![:space:]]*}"}"; fi
+        act="${act#"${act%%[![:space:]]*}"}"
+        act="${act%"${act##*[![:space:]]}"}"
+        out+="$(_dsnd_json_str "$chunk")+"
+        case "$act" in
+            '') ;;
+            .) out+='.' ;;
+            .*) out+="($act|nv|tostring)" ;;
+            'json '*) out+="(${act#json }|nv|tojson)" ;;
+            'println '*) out+="(${act#println }|nv|tostring)+\"\n\"" ;;
+            'range '*)
+                field="${act#range }"
+                inner="${t%%"$open"end*}"
+                t="${t#*"$open"end}"
+                t="${t#*"$close"}"
+                out+="((($field)//[])|map($(_dsnd_tpl_expr "$inner")))|join(\"\"))"
+                ;;
+            'if '*)
+                field="${act#if }"
+                rest="${t%%"$open"end*}"
+                t="${t#*"$open"end}"
+                t="${t#*"$close"}"
+                if [[ "$rest" == *"$open"else* ]]; then
+                    inner="${rest%%"$open"else*}"
+                    els="${rest#*"$open"else}"
+                    els="${els#"${els%%[![:space:]]*}"}"
+                    els="${els#*"$close"}"
+                else inner="$rest"; els=''; fi
+                out+="(if ($field) then ($(_dsnd_tpl_expr "$inner")) else ($(_dsnd_tpl_expr "$els")) end)"
+                ;;
+            *) return 1 ;;
+        esac
+        out+='+'
+    done
+    [[ -n "$t" ]] && out+="$(_dsnd_json_str "$t")+"
+    out="${out%+}"
+    [[ -n "$out" ]] || out='""'
+    printf '%s' "$out"
+}
+
+_dsnd_fmt_output() { # <ID 欄標題> <JSON 陣列> <Go template> — 以 jq 套用 docker --format;無法處理回傳 1
+    local idtitle="$1" json="$2" tpl="$3" prog hdr='' f t pat
+    command -v jq >/dev/null 2>&1 || { warn "找不到 jq:--format 改用預設輸出"; return 1; }
+    tpl="${tpl//\\t/$'\t'}"
+    tpl="${tpl//\\n/$'\n'}"
+    if [[ "$tpl" == 'table '* ]]; then
+        tpl="${tpl#table }"
+        hdr="$tpl"
+        while [[ "$hdr" == *'{{.'* ]]; do
+            f="${hdr#*{{.}"; f="${f%%\}\}*}"
+            [[ -n "$f" ]] || break
+            if [[ "$f" == ID ]]; then t="$idtitle"; else
+                t="$(printf '%s' "$f" | sed -E 's/([a-z0-9])([A-Z])/\1 \2/g')"
+                t="${t^^}"
+            fi
+            pat="{{.$f}}"
+            hdr="${hdr//"$pat"/$t}"
+        done
     fi
-    # 命令組裝:未給 -w 沿用映像 WORKDIR(docker 語義,目錄不存在則建立);
-    # -w 以內層 sh -c cd;entrypoint 已併入 cmd
-    [[ -z "$workdir" && "$img_wd" == /* ]] && workdir="$img_wd"
-    local -a exec_cmd=("${cmd[@]}")
-    if [[ -n "$workdir" ]]; then
-        [[ "$workdir" != /* || -d "$rootfs$workdir" ]] || mkdir -p "$rootfs$workdir"
-        # shellcheck disable=SC2016  # $0/$@ 需在 rootfs 內的 sh 展開
-        exec_cmd=(/bin/sh -c 'cd "$0" >/dev/null 2>&1 || exit 1; exec "$@"' "$workdir" "${cmd[@]}")
-    fi
-    local rc=0
-    if [[ $detach -eq 1 ]]; then
-        local logfile="${DSND_CHROOT_LOG:-/var/log/dsnd-chroot.log}"
-        nohup env "${child_env[@]}" chroot "$rootfs" "${exec_cmd[@]}" >> "$logfile" 2>&1 &
-        local bgpid=$!
-        {
-            echo "NAME=$name"
-            echo "IMAGE=$image"
-            echo "PID=$bgpid"
-            echo "CREATED='$(date '+%Y-%m-%d %H:%M:%S')'"
-            echo "LOG=$logfile"
-        } > "$crdir/meta.env"
-        if [[ $rm_flag -eq 1 ]]; then
-            warn "--rm 與 -d 併用:rootfs 與容器記錄保留(後台進程退出後不自動清理,請以 rm 子命令清理)"
-        fi
-        log "後台執行:$name(PID $bgpid);日誌:$logfile"
+    prog="$(_dsnd_tpl_expr "$tpl")" || { warn "不支援的 --format 語法:$tpl(改用預設輸出)"; return 1; }
+    if [[ -z "$hdr" ]]; then
+        jq -r 'def nv: if . == null then "<no value>" else . end; .[] | ('"$prog"')' <<<"$json"
         return 0
     fi
-    log "以 chroot 執行(rootfs:$rootfs):${cmd[*]}"
-    env "${child_env[@]}" chroot "$rootfs" "${exec_cmd[@]}"
-    rc=$?
-    rm -rf "$dir"
-    if [[ $rm_flag -eq 1 ]]; then
-        log "--rm 已清理 rootfs"
+    {
+        printf '%s\n' "$hdr"
+        jq -r 'def nv: if . == null then "<no value>" else . end; .[] | ('"$prog"')' <<<"$json"
+    } | _dsnd_table_tab
+    return 0
+}
+
+_dsnd_table_tab() { # stdin 各行(TAB 分隔)以表格式對齊輸出;首行為表頭
+    local -a lines row
+    local line i n=0 cell
+    mapfile -t lines
+    [[ ${#lines[@]} -gt 0 ]] || return 0
+    IFS=$'\t' read -r -a row <<<"${lines[0]}"
+    n=${#row[@]}
+    local -a w=()
+    for ((i = 0; i < n; i++)); do w[i]=0; done
+    for line in "${lines[@]}"; do
+        IFS=$'\t' read -r -a row <<<"$line"
+        for ((i = 0; i < n; i++)); do cell="${row[i]:-}"; (( ${#cell} > w[i] )) && w[i]=${#cell}; done
+    done
+    for line in "${lines[@]}"; do
+        IFS=$'\t' read -r -a row <<<"$line"
+        for ((i = 0; i < n; i++)); do printf '%-*s' "$((w[i] + 3))" "${row[i]:-}"; done
+        printf '\n'
+    done
+    return 0
+}
+
+_dsnd_bg_spawn() { # <logfile> <exitfile> <cmd…> — 以獨立進程組在後台執行;DSND_BG_PID = 組長 PID
+    local logfile="$1" exitfile="$2"
+    shift 2
+    DSND_CR_EXIT="$exitfile" nohup setsid bash -c "$_DSND_WAITER" dsnd "$@" >>"$logfile" 2>&1 </dev/null &
+    DSND_BG_PID=$!
+}
+
+_dsnd_user_ids() { # <user[:group]> <rootfs> — 輸出 uid:gid(名稱查 rootfs 的 passwd/group)
+    local u="${1%%:*}" g='' r="$2" line
+    [[ "$1" == *:* ]] && g="${1#*:}"
+    [[ "$u" =~ ^[0-9]+$ ]] || {
+        line="$(grep -m1 "^$u:" "$r/etc/passwd" 2>/dev/null)" || true
+        [[ -n "$line" ]] || die "unable to find user $u: no matching entries in passwd file"
+        u="${line#*:}"; u="${u%%:*}"
+        [[ -z "$g" ]] && { g="${line#*:*:*:}"; g="${g%%:*}"; }
+    }
+    [[ -z "$g" ]] && g=0
+    if [[ ! "$g" =~ ^[0-9]+$ ]]; then
+        line="$(grep -m1 "^$g:" "$r/etc/group" 2>/dev/null)" || true
+        [[ -n "$line" ]] || die "unable to find group $g: no matching entries in group file"
+        g="${line#*:}"; g="${g%%:*}"
+    fi
+    echo "$u:$g"
+}
+
+_dsnd_user_home() { grep -m1 "^$1:" "$2/etc/passwd" 2>/dev/null | cut -d: -f6; }
+
+_dsnd_proot_ok() { command -v proot >/dev/null 2>&1 && proot -r / /bin/true >/dev/null 2>&1; }
+
+_dsnd_proot_koe() { proot -r / --kill-on-exit /bin/true >/dev/null 2>&1; } # proot 5.1 以前無此選項
+
+_dsnd_chroot_ok() { chroot / /bin/sh -c : >/dev/null 2>&1; } # 受限容器常缺 CAP_SYS_CHROOT
+
+_dsnd_executor_pick() { # 輸出 proot|chroot|none(DSND_EXECUTOR=proot|chroot|auto;auto 實測 proot → chroot)
+    local ex="${DSND_EXECUTOR:-auto}"
+    if [[ "$ex" == auto ]]; then
+        if _dsnd_proot_ok; then ex=proot
+        elif _dsnd_chroot_ok; then ex=chroot
+        else ex=none; fi
+    fi
+    echo "$ex"
+}
+
+_dsnd_no_executor_msg() { # 無可用執行器時的說明(區分未安裝 proot 與 proot 無法執行)
+    if command -v proot >/dev/null 2>&1; then
+        echo "此環境不允許 chroot(缺 CAP_SYS_CHROOT),且 proot 無法執行(平台多半禁止 ptrace):請改用允許 chroot 或 ptrace 的環境"
     else
-        log "已清理 rootfs:$dir(每次 run 獨立解包,不快取)"
+        echo "此環境不允許 chroot(缺 CAP_SYS_CHROOT),且找不到可用的 proot:請執行 apt-get install -y proot(或自備靜態 proot 置於 PATH)後重試"
+    fi
+}
+
+_dsnd_exec_prefix() { # <rootfs> <執行器> <uid:gid> <src dst>… — 組 EXEC_CMD(執行器前綴 + 掛載)
+    local r="$1" ex="$2" ids="$3"
+    local uid="${ids%%:*}" gid="${ids#*:}"
+    shift 3
+    EXEC_CMD=()
+    if [[ "$ex" == proot ]]; then
+        command -v proot >/dev/null 2>&1 || die "找不到 proot:請安裝 proot 或設 DSND_EXECUTOR=chroot"
+        if [[ "$uid" != 0 ]]; then
+            if command -v setpriv >/dev/null 2>&1; then
+                EXEC_CMD+=(setpriv --reuid="$uid" --regid="$gid" --clear-groups)
+            else
+                warn "找不到 setpriv:容器以 root 執行(--user 未生效)"
+            fi
+        fi
+        EXEC_CMD+=(proot -r "$r" -b /dev -b /proc -b /sys -b /tmp)
+        while [[ $# -ge 2 ]]; do EXEC_CMD+=(-b "$1:$2"); shift 2; done
+        EXEC_CMD+=(-w "${RUN_WD:-/}")
+        if _dsnd_proot_koe; then EXEC_CMD+=(--kill-on-exit); fi
+    else
+        if [[ "$uid" != 0 ]]; then EXEC_CMD+=(chroot "--userspec=$uid:$gid" "$r"); else EXEC_CMD+=(chroot "$r"); fi
+        # shellcheck disable=SC2016  # sh -c 內的 $0/$@ 於容器內展開
+        [[ -n "${RUN_WD:-}" ]] && EXEC_CMD+=(/bin/sh -c 'cd "$0" >/dev/null 2>&1 || exit 1; exec "$@"' "$RUN_WD")
+    fi
+    return 0
+}
+
+_dsnd_opt_kind() { # <長選項> — value|bool|unknown
+    case "$1" in
+        --attach | --blkio-weight | --blkio-weight-device | --cap-add | --cap-drop | --cgroup-parent | --cgroupns | --cidfile | --cpu-period | --cpu-quota | --cpu-rt-period | --cpu-rt-runtime | --cpu-shares | --cpus | --cpuset-cpus | --cpuset-mems | --detach-keys | --device | --device-cgroup-rule | --device-read-bps | --device-read-iops | --device-write-bps | --device-write-iops | --dns | --dns-option | --dns-search | --domainname | --entrypoint | --env | --env-file | --expose | --gpus | --group-add | --health-cmd | --health-interval | --health-retries | --health-start-period | --health-timeout | --hostname | --ip | --ip6 | --ipc | --isolation | --label | --label-file | --link | --link-local-ips | --log-driver | --log-opt | --mac-address | --memory | --memory-reservation | --memory-swap | --memory-swappiness | --mount | --name | --net | --network | --network-alias | --alias | --oom-score-adj | --pid | --pids-limit | --platform | --publish | --pull | --restart | --runtime | --security-opt | --shm-size | --stop-signal | --stop-timeout | --storage-opt | --sysctl | --tmpfs | --ulimit | --user | --userns | --uts | --volume | --volume-from | --volumes-from | --workdir | --add-host)
+            echo value ;;
+        --detach | --init | --interactive | --no-healthcheck | --privileged | --publish-all | --read-only | --read-only-tmpfs | --rm | --sig-proxy | --tty)
+            echo bool ;;
+        *) echo unknown ;;
+    esac
+}
+
+_dsnd_env_file() { # <file> — 逐行 KEY=VAL(略過空行與註解)加入 RUN_ENV
+    local line
+    [[ -f "$1" ]] || die "unable to read env file '$1': open $1: no such file or directory"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == '' || "$line" == \#* ]] && continue
+        RUN_ENV+=("$line")
+    done <"$1"
+    return 0
+}
+
+_dsnd_label_file() { # <file> — 逐行 k=v 加入 RUN_LABELS
+    local line
+    [[ -f "$1" ]] || die "unable to read label file '$1': open $1: no such file or directory"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == '' || "$line" == \#* ]] && continue
+        RUN_LABELS+=("$line")
+    done <"$1"
+    return 0
+}
+
+_dsnd_add_bind() { # <src> <dst> — 具名卷轉宿主路徑;相對路徑補 $PWD
+    local src="$1" dst="$2"
+    [[ "$dst" == /* ]] || die "invalid mount config for type \"bind\": invalid path: $dst"
+    case "$src" in
+        /*) ;;
+        . | ./* | .. | ../*) src="$PWD/$src" ;;
+        *) src="$(_dsnd_volroot)/$src" ;;
+    esac
+    RUN_BINDS+=("$src" "$dst")
+}
+
+_dsnd_add_volume() { # <-v 語法> [name|path:]dst[:ro]
+    local src dst
+    case "$1" in
+        *:*) src="${1%%:*}"; dst="${1#*:}"; dst="${dst%%:*}" ;;
+        *) src=''; dst="$1" ;;
+    esac
+    [[ "$dst" == /* ]] || die "invalid volume specification: '$1'"
+    if [[ -z "$src" ]]; then
+        src="$(_dsnd_volroot)/anon-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    fi
+    _dsnd_add_bind "$src" "$dst"
+}
+
+_dsnd_add_mount() { # <--mount 語法> type=bind|volume,src=,dst=|target=
+    local kv src='' dst='' type='volume'
+    local IFS=','
+    for kv in $1; do
+        case "$kv" in
+            type=*) type="${kv#type=}" ;;
+            src=* | source=*) src="${kv#*=}" ;;
+            dst=* | destination=* | target=*) dst="${kv#*=}" ;;
+        esac
+    done
+    [[ "$type" == tmpfs ]] && return 0
+    _dsnd_add_bind "${src:-}" "${dst:?"invalid mount config: $1"}"
+}
+
+_dsnd_run_set() { # <長選項> <值> — 套用一個 docker run 選項
+    case "$1" in
+        --detach) RUN_DETACH=1 ;;
+        --rm) RUN_RM=1 ;;
+        --interactive) RUN_INTERACTIVE=1 ;;
+        --tty) RUN_TTY=1 ;;
+        --name) RUN_NAME="$2" ;;
+        --workdir) RUN_WD="$2" ;;
+        --user) RUN_USER="$2" ;;
+        --entrypoint) RUN_ENTRYPOINT="$2"; RUN_EP_SET=1 ;;
+        --restart) RUN_RESTART="$2" ;;
+        --pull) RUN_PULL="$2" ;;
+        --hostname) RUN_HOSTNAME="$2" ;;
+        --network) RUN_NETWORK="$2" ;;
+        --cidfile) RUN_CIDFILE="$2" ;;
+        --env) RUN_ENV+=("$2") ;;
+        --env-file) _dsnd_env_file "$2" ;;
+        --label) RUN_LABELS+=("$2") ;;
+        --label-file) _dsnd_label_file "$2" ;;
+        --volume) _dsnd_add_volume "$2" ;;
+        --mount) _dsnd_add_mount "$2" ;;
+        --add-host) RUN_ADDHOST+=("$2") ;;
+        --dns) RUN_DNS+=("$2") ;;
+        --publish | --publish-all) RUN_PUBLISH=1 ;;
+        --privileged | --cap-add | --cap-drop | --device | --gpus | --device-cgroup-rule) RUN_PRIV=1 ;;
+    esac
+}
+
+_dsnd_run_parse() { # <docker run 參數…> — 填 RUN_*;回傳 2 = 應交真實 CLI(--help)
+    RUN_DETACH=0 RUN_RM=0 RUN_INTERACTIVE=0 RUN_TTY=0 RUN_PUBLISH=0 RUN_PRIV=0 RUN_EP_SET=0
+    RUN_NAME='' RUN_WD='' RUN_USER='' RUN_ENTRYPOINT='' RUN_RESTART='' RUN_PULL=missing
+    RUN_HOSTNAME='' RUN_NETWORK='' RUN_CIDFILE='' RUN_IMAGE=''
+    RUN_ENV=() RUN_LABELS=() RUN_BINDS=() RUN_ADDHOST=() RUN_DNS=() RUN_CMD=()
+    local arg opt val rest short kind
+    while [[ $# -gt 0 ]]; do
+        arg="$1"
+        case "$arg" in
+            --) shift; break ;;
+            --help) return 2 ;;
+            --*=*) opt="${arg%%=*}"; val="${arg#*=}"; kind="$(_dsnd_opt_kind "$opt")"; shift ;;
+            --*)
+                opt="$arg"; val=''; shift
+                kind="$(_dsnd_opt_kind "$opt")"
+                if [[ "$kind" == value ]]; then
+                    [[ $# -gt 0 ]] || die "unknown flag: $opt"
+                    val="$1"; shift
+                fi ;;
+            -*)
+                rest="${arg#-}"; shift
+                while [[ -n "$rest" ]]; do
+                    short="${rest:0:1}"; rest="${rest:1}"
+                    case "$short" in
+                        d) _dsnd_run_set --detach '' ;;
+                        i) _dsnd_run_set --interactive '' ;;
+                        t) _dsnd_run_set --tty '' ;;
+                        P) _dsnd_run_set --publish-all '' ;;
+                        a | c | e | h | m | p | u | v | w)
+                            if [[ -n "$rest" ]]; then val="${rest#=}"; rest=''; else [[ $# -gt 0 ]] || die "unknown flag: -$short"; val="$1"; shift; fi
+                            case "$short" in
+                                a) opt=--attach ;;
+                                c) opt=--cpu-shares ;;
+                                e) opt=--env ;;
+                                h) opt=--hostname ;;
+                                m) opt=--memory ;;
+                                p) opt=--publish ;;
+                                u) opt=--user ;;
+                                v) opt=--volume ;;
+                                w) opt=--workdir ;;
+                            esac
+                            _dsnd_run_set "$opt" "$val" ;;
+                        *) die "unknown flag: -$short" ;;
+                    esac
+                done
+                continue ;;
+            *) break ;;
+        esac
+        [[ "$kind" == unknown ]] && die "unknown flag: $opt"
+        [[ "$kind" == bool ]] && { [[ "$arg" == --*=* ]] && die "unknown flag: $opt"; val=''; }
+        _dsnd_run_set "$opt" "$val"
+    done
+    RUN_IMAGE="${1:-}"
+    [[ $# -gt 0 ]] && shift
+    RUN_CMD=("$@")
+    return 0
+}
+
+_dsnd_gen_name() { # docker 風格隨機容器名
+    local -a adj=(happy sleepy brave quick quiet bright calm eager fuzzy gentle jolly lucky mighty proud swift)
+    local -a nau=(einstein tesla newton darwin curie galileo bohr euler fermi turing hopper hertz kepler)
+    echo "${adj[RANDOM % ${#adj[@]}]}_${nau[RANDOM % ${#nau[@]}]}"
+}
+
+_dsnd_cr_valid_name() { [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; }
+
+_dsnd_cr_names() { # 列出全部容器名
+    local d
+    [[ -d "$(_dsnd_cbase)/containers" ]] || return 0
+    for d in "$(_dsnd_cbase)"/containers/*/; do
+        [[ -d "$d" ]] || continue
+        d="${d%/}"
+        echo "${d##*/}"
+    done
+    return 0
+}
+
+_dsnd_cr_resolve() { # <名稱或 ID 前綴> — 輸出容器名
+    local q="$1" n found='' hits=0 f
+    if [[ -d "$(_dsnd_cbase)/containers/$q" ]]; then echo "$q"; return 0; fi
+    for n in $(_dsnd_cr_names); do
+        f="$(_dsnd_cbase)/containers/$n/meta.env"
+        if [[ -f "$f" ]] && grep -qs "^M_ID=$q" "$f"; then found="$n"; hits=$((hits + 1)); fi
+    done
+    case "$hits" in
+        0) echo "Error: No such container: $q" >&2; return 1 ;;
+        1) echo "$found" ;;
+        *) echo "Error: Multiple IDs found with provided prefix: $q" >&2; return 1 ;;
+    esac
+}
+
+_dsnd_cr_load() { # <name> — 把 meta.env 載入 M_*;未登記回傳 1
+    local f
+    f="$(_dsnd_cbase)/containers/$1/meta.env"
+    M_ID='' M_NAME='' M_IMAGE='' M_PID='' M_CREATED_EPOCH=0 M_CREATED='' M_LOG='' M_EXECUTOR=chroot
+    M_COMMAND=() M_ENV=() M_ARGV=() M_RESTART='' M_LABELS=() M_BINDS=() M_WD='' M_USER='' M_HOSTNAME=''
+    M_ADDHOST=() M_DNS=() M_AUTOREMOVE=0 M_MANUALLY_STOPPED=0 M_COMPOSE_PROJECT='' M_COMPOSE_SERVICE=''
+    [[ -f "$f" ]] || return 1
+    # shellcheck disable=SC1090
+    . "$f"
+    return 0
+}
+
+_dsnd_cr_save() { # <name> — 由 M_* 寫回 meta.env(陣列以 %q 序列化,可直接 source)
+    local d
+    d="$(_dsnd_cbase)/containers/$1"
+    mkdir -p "$d"
+    {
+        printf 'M_ID=%q\nM_NAME=%q\nM_IMAGE=%q\nM_PID=%q\nM_CREATED_EPOCH=%q\nM_CREATED=%q\nM_LOG=%q\n' \
+        "$M_ID" "$M_NAME" "$M_IMAGE" "$M_PID" "$M_CREATED_EPOCH" "$M_CREATED" "$M_LOG"
+        printf 'M_EXECUTOR=%q\nM_RESTART=%q\nM_WD=%q\nM_USER=%q\nM_HOSTNAME=%q\n' "$M_EXECUTOR" "$M_RESTART" "$M_WD" "$M_USER" "$M_HOSTNAME"
+        printf 'M_AUTOREMOVE=%q\nM_MANUALLY_STOPPED=%q\nM_COMPOSE_PROJECT=%q\nM_COMPOSE_SERVICE=%q\n' \
+            "$M_AUTOREMOVE" "$M_MANUALLY_STOPPED" "$M_COMPOSE_PROJECT" "$M_COMPOSE_SERVICE"
+        printf 'M_COMMAND=('; printf '%q ' "${M_COMMAND[@]}"; printf ')\n'
+        printf 'M_ENV=('; printf '%q ' "${M_ENV[@]}"; printf ')\n'
+        printf 'M_ARGV=('; printf '%q ' "${M_ARGV[@]}"; printf ')\n'
+        printf 'M_LABELS=('; printf '%q ' "${M_LABELS[@]}"; printf ')\n'
+        printf 'M_BINDS=('; printf '%q ' "${M_BINDS[@]}"; printf ')\n'
+        printf 'M_ADDHOST=('; printf '%q ' "${M_ADDHOST[@]}"; printf ')\n'
+        printf 'M_DNS=('; printf '%q ' "${M_DNS[@]}"; printf ')\n'
+    } >"$d/meta.env.tmp"
+    mv -f "$d/meta.env.tmp" "$d/meta.env"
+}
+
+_dsnd_cr_exit_code() { # <name> — 退出碼(退出記錄檔)
+    local code=''
+    [[ -r "$(_dsnd_cbase)/containers/$1/exit" ]] && read -r code _ <"$(_dsnd_cbase)/containers/$1/exit"
+    echo "${code:-0}"
+}
+
+_dsnd_cr_status() { # <name> — 輸出 created|running|paused|exited(須先 _dsnd_cr_load)
+    [[ -n "$M_PID" ]] || { echo created; return 0; }
+    [[ ! -e "$(_dsnd_cbase)/containers/$1/exit" ]] || { echo exited; return 0; }
+    local st=''
+    if [[ -r "/proc/$M_PID/stat" ]]; then
+        st="$(</proc/"$M_PID"/stat)"
+        st="${st##*\) }"
+        st="${st%% *}"
+    fi
+    case "$st" in
+        '' | Z | X | x) echo exited ;; # 父進程未收屍的 zombie 等同已退出
+        T | t) echo paused ;;
+        *) echo running ;;
+    esac
+}
+
+_dsnd_cr_write_exit() { # <name> <code> — waiter 來不及記錄時(被 KILL/TERM 波及)補寫退出記錄
+    local f
+    f="$(_dsnd_cbase)/containers/$1/exit"
+    [[ -e "$f" ]] || printf '%s %s\n' "$2" "$(_dsnd_now)" >"$f"
+}
+
+_dsnd_cr_rootfs() { # <name> — 容器 rootfs 路徑
+    local dir
+    dir="$(_dsnd_cbase)/runs/$1"
+    echo "$dir/rootfs"
+}
+
+_dsnd_cr_remove() { # <name> — 刪除容器記錄、rootfs 與日誌
+    local base
+    base="$(_dsnd_cbase)"
+    rm -rf "$base/containers/$1" "$base/runs/$1" "$base/logs/$1.log"
+}
+
+_dsnd_vol_prepare() { # <name> <rootfs> — 建立卷來源目錄;chroot 模式 copy-in(空卷以映像內容初始化)
+    local i=0 src dst
+    while ((i + 1 < ${#M_BINDS[@]})); do
+        src="${M_BINDS[i]}" dst="${M_BINDS[i + 1]}"
+        mkdir -p "$src" "$rootfs$dst"
+        if [[ "$M_EXECUTOR" != proot ]]; then
+            if [[ -z "$(ls -A "$src" 2>/dev/null)" ]]; then
+                cp -a "$rootfs$dst/." "$src/" 2>/dev/null || true
+            else
+                cp -a "$src/." "$rootfs$dst/" 2>/dev/null || true
+            fi
+        fi
+        i=$((i + 2))
+    done
+    return 0
+}
+
+_dsnd_vol_sync_out() { # <name> <rootfs> — chroot 模式:容器停止後把掛載點內容回寫卷
+    local i=0 src dst
+    local rootfs="$2"
+    [[ "$M_EXECUTOR" == proot ]] && return 0
+    while ((i + 1 < ${#M_BINDS[@]})); do
+        src="${M_BINDS[i]}" dst="${M_BINDS[i + 1]}"
+        if [[ -d "$rootfs$dst" ]]; then
+            mkdir -p "$src"
+            if command -v rsync >/dev/null 2>&1; then rsync -a --delete "$rootfs$dst/" "$src/"; else cp -a "$rootfs$dst/." "$src/" 2>/dev/null || true; fi
+        fi
+        i=$((i + 2))
+    done
+    return 0
+}
+
+_dsnd_runtime_etc() { # <name> — proot 模式:每容器私有的 hosts/resolv.conf/hostname(綁入 /etc)
+    local d n h
+    d="$(_dsnd_cbase)/containers/$1"
+    mkdir -p "$d"
+    if [[ -f "${DSND_RESOLV_CONF:-/etc/resolv.conf}" ]]; then cp "${DSND_RESOLV_CONF:-/etc/resolv.conf}" "$d/resolv.conf"; else : >"$d/resolv.conf"; fi
+    for n in "${RUN_DNS[@]}"; do echo "nameserver $n" >>"$d/resolv.conf"; done
+    if [[ -f /etc/hosts ]]; then cp /etc/hosts "$d/hosts"; else printf '127.0.0.1\tlocalhost\n::1\tlocalhost\n' >"$d/hosts"; fi
+    for h in "${RUN_ADDHOST[@]}"; do printf '%s\t%s\n' "${h%%:*}" "${h#*:}" >>"$d/hosts"; done
+    if [[ -n "${RUN_HOSTNAME:-}" ]]; then printf '%s\n' "$RUN_HOSTNAME" >"$d/hostname"
+    elif [[ -f /etc/hostname ]]; then cp /etc/hostname "$d/hostname"
+    else hostname >"$d/hostname" 2>/dev/null || echo localhost >"$d/hostname"; fi
+}
+
+# 準備容器的執行環境檔(依 M_* 重放 --hostname/--dns/--add-host)
+_dsnd_runtime_prepare() { # <name> <rootfs>
+    RUN_HOSTNAME="$M_HOSTNAME"; RUN_ADDHOST=("${M_ADDHOST[@]}"); RUN_DNS=("${M_DNS[@]}"); RUN_WD="$M_WD"
+    if [[ "$M_EXECUTOR" == proot ]]; then _dsnd_runtime_etc "$1"; else _dsnd_inject_runtime_files "$2"; fi
+    _dsnd_vol_prepare "$1" "$2"
+}
+
+_dsnd_materialize_one() { # <name> — 依 M_IMAGE 重新解包 rootfs 並準備執行環境檔
+    local dir rootfs
+    dir="$(_dsnd_cbase)/runs/$1"
+    rootfs="$(_dsnd_materialize "$M_IMAGE" "$dir")" || { echo "Error: 無法取得映像 rootfs:$M_IMAGE(請先 docker pull)" >&2; return 1; }
+    _dsnd_runtime_prepare "$1" "$rootfs"
+}
+
+_dsnd_cr_exec_args() { # <name> — 依 M_* 組 EXEC_CMD(執行器 + 掛載)與 EXEC_ENV
+    local name="$1" dir rootfs crdir ids hm
+    dir="$(_dsnd_cbase)/runs/$name"; crdir="$(_dsnd_cbase)/containers/$name"
+    rootfs="$dir/rootfs"
+    ids="$(_dsnd_user_ids "${M_USER:-0}" "$rootfs")"
+    RUN_WD="$M_WD"
+    EXEC_ENV=("${M_ENV[@]}")
+    if [[ "$ids" != 0:* && "${M_ENV[*]}" != *HOME=* ]]; then hm="$(_dsnd_user_home "${ids%%:*}" "$rootfs")"; EXEC_ENV+=("HOME=${hm:-/}"); fi
+    if [[ "$M_EXECUTOR" == proot ]]; then
+        _dsnd_exec_prefix "$rootfs" proot "$ids" "$crdir/hosts" /etc/hosts "$crdir/resolv.conf" /etc/resolv.conf "$crdir/hostname" /etc/hostname ${M_BINDS[@]+"${M_BINDS[@]}"}
+    else
+        _dsnd_exec_prefix "$rootfs" chroot "$ids" ${M_BINDS[@]+"${M_BINDS[@]}"}
+    fi
+}
+
+_dsnd_cr_spawn_bg() { # <name> — 以獨立進程組啟動容器並登記 PID
+    local base
+    base="$(_dsnd_cbase)"
+    mkdir -p "$base/logs"
+    rm -f "$base/containers/$1/exit"
+    printf '%s\n' "$(_dsnd_now)" >"$base/containers/$1/started"
+    _dsnd_cr_exec_args "$1"
+    _dsnd_bg_spawn "$M_LOG" "$base/containers/$1/exit" env -i "${EXEC_ENV[@]}" "${EXEC_CMD[@]}" ${M_COMMAND[@]+"${M_COMMAND[@]}"}
+    M_PID="$DSND_BG_PID"
+    M_MANUALLY_STOPPED=0
+    _dsnd_cr_save "$1"
+}
+
+# 映像來源:無掛載映像庫 / dockerd(scrub 模式)/ 皆無
+_dsnd_image_source() { # <ref> — 輸出 store|docker|none
+    if _dsnd_ml_has "$1"; then echo store; return 0; fi
+    if [[ "${DSND_MOUNTLESS_ACTIVE:-0}" != "1" ]] && docker image inspect "$1" >/dev/null 2>&1; then echo docker; return 0; fi
+    echo none
+    return 0
+}
+
+_dsnd_run_prepare() { # <docker run 原始參數…> — 拉 → 解包 → 組態 → 寫 meta;stdout 輸出容器名
+    local ref="$RUN_IMAGE" base name dir rootfs src
+    local -a img_ep=() img_cmd=() img_env=()
+    local img_wd='' img_user=''
+    base="$(_dsnd_cbase)"
+    src="$(_dsnd_image_source "$ref")"
+    if [[ "$RUN_PULL" == always || "$src" == none ]]; then
+        [[ "$RUN_PULL" != never ]] || die "Unable to find image '$ref' locally"
+        if [[ "$src" == none ]]; then echo "Unable to find image '$ref' locally" >&2; fi
+        dsnd_ml_pull "$ref" >&2 || return 1
+    fi
+    if [[ -n "$RUN_NAME" ]]; then
+        name="$RUN_NAME"
+        _dsnd_cr_valid_name "$name" || die "Invalid container name ($name): only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"
+        [[ ! -e "$base/containers/$name" ]] || die "Error: 容器名已存在:/$name(以 docker rm $name 刪除後重試)"
+    else
+        name="$(_dsnd_gen_name)"
+        while [[ -e "$base/containers/$name" ]]; do name="$(_dsnd_gen_name)"; done
+    fi
+    M_NAME="$name"
+    M_CREATED_EPOCH="$(_dsnd_now)"
+    M_CREATED="$(date -u -d "@$M_CREATED_EPOCH" '+%Y-%m-%d %H:%M:%S +0000 UTC' 2>/dev/null || date -u '+%Y-%m-%d %H:%M:%S +0000 UTC')"
+    M_ID="$(printf '%s' "$name $M_CREATED_EPOCH" | sha256sum | cut -c1-64)"
+    M_IMAGE="$ref"
+    M_LOG="$base/logs/$name.log"
+    M_EXECUTOR="$(_dsnd_executor_pick)"
+    if [[ "$M_EXECUTOR" == none ]]; then
+        die "$(_dsnd_no_executor_msg)"
+    fi
+    M_PID=''
+    M_AUTOREMOVE=0 M_MANUALLY_STOPPED=0
+    M_RESTART="$RUN_RESTART" M_LABELS=("${RUN_LABELS[@]}") M_BINDS=("${RUN_BINDS[@]}")
+    M_WD="$RUN_WD" M_USER="$RUN_USER" M_HOSTNAME="$RUN_HOSTNAME" M_ADDHOST=("${RUN_ADDHOST[@]}") M_DNS=("${RUN_DNS[@]}")
+    M_COMPOSE_PROJECT='' M_COMPOSE_SERVICE=''
+    M_ARGV=("$@")
+    _dsnd_load_image_config "$ref" img_ep img_cmd img_env img_wd img_user
+    [[ -n "$M_WD" ]] || M_WD="$img_wd"
+    [[ -n "$M_USER" ]] || M_USER="$img_user"
+    M_ENV=("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "HOME=/")
+    M_ENV+=("${img_env[@]}")
+    M_ENV+=("${RUN_ENV[@]}")
+    M_COMMAND=()
+    if [[ "$RUN_EP_SET" == 1 ]]; then
+        [[ -n "$RUN_ENTRYPOINT" ]] && M_COMMAND=("$RUN_ENTRYPOINT")
+    else
+        M_COMMAND=("${img_ep[@]}")
+    fi
+    if [[ ${#RUN_CMD[@]} -gt 0 ]]; then
+        M_COMMAND+=("${RUN_CMD[@]}")
+    elif [[ "$RUN_EP_SET" != 1 ]]; then
+        M_COMMAND+=("${img_cmd[@]}")
+    fi
+    [[ ${#M_COMMAND[@]} -gt 0 ]] || die "No command specified"
+    dir="$base/runs/$name"
+    rootfs="$(_dsnd_materialize "$ref" "$dir")" || die "無法取得映像 rootfs:$ref(請先 docker pull;若 pull 亦失敗,此環境需宿主以特權模式運行容器)"
+    _dsnd_runtime_prepare "$name" "$rootfs"
+    _dsnd_cr_save "$name"
+    [[ -n "$RUN_CIDFILE" ]] && printf '%s\n' "$M_ID" >"$RUN_CIDFILE"
+    echo "$name"
+}
+
+dsnd_cmd_run() { # <docker run 參數…>
+    local prc=0 rc=0 name rootfs
+    _dsnd_run_parse "$@" || prc=$?
+    if [[ "$prc" == 2 ]]; then _dsnd_exec_real run "$@"; return $?; fi
+    [[ -n "$RUN_IMAGE" ]] || die '"docker run" requires at least 1 argument'
+    name="$(_dsnd_run_prepare "$@")" || return 1
+    _dsnd_cr_load "$name"
+    if [[ "$RUN_DETACH" == 1 ]]; then
+        _dsnd_cr_spawn_bg "$name" || return 1
+        if [[ "$RUN_RM" == 1 ]]; then M_AUTOREMOVE=1; _dsnd_cr_save "$name"; fi
+        [[ "$RUN_PRIV" == 1 ]] && warn "--privileged/--cap-add/--device 不生效(無掛載模式共用宿主權限)"
+        [[ -n "$RUN_NETWORK" && "$RUN_NETWORK" != host && "$RUN_NETWORK" != none ]] && warn "--network 不生效(無掛載模式共用宿主網路)"
+        (( RUN_INTERACTIVE || RUN_TTY )) && warn "-i/-t 僅前台可用;本次已忽略"
+        [[ "$RUN_PUBLISH" == 1 ]] && warn "端口映射不生效(無掛載模式共用宿主網路;容器埠即宿主埠),-p 已忽略"
+        echo "$M_ID"
+        return 0
+    fi
+    _dsnd_cr_exec_args "$name"
+    env -i "${EXEC_ENV[@]}" "${EXEC_CMD[@]}" "${M_COMMAND[@]}"
+    rc=$?
+    rootfs="$(_dsnd_cr_rootfs "$name")"
+    _dsnd_vol_sync_out "$name" "$rootfs"
+    rm -rf "$(_dsnd_cbase)/runs/$name"
+    if [[ "$RUN_RM" == 1 ]]; then _dsnd_cr_remove "$name"; else M_PID=""; _dsnd_cr_save "$name"; fi
+    return $rc
+}
+
+dsnd_cmd_create() { # <docker create 參數…>
+    local prc=0 name
+    _dsnd_run_parse "$@" || prc=$?
+    if [[ "$prc" == 2 ]]; then _dsnd_exec_real create "$@"; return $?; fi
+    [[ -n "$RUN_IMAGE" ]] || die '"docker create" requires at least 1 argument'
+    name="$(_dsnd_run_prepare "$@")" || return 1
+    _dsnd_cr_load "$name"
+    echo "$M_ID"
+}
+
+dsnd_cmd_start() { # <name…>
+    local name st rc=0
+    [[ $# -gt 0 ]] || die '"docker start" requires at least 1 argument'
+    for name in "$@"; do
+        name="$(_dsnd_cr_resolve "$name")" || { rc=1; continue; }
+        _dsnd_cr_load "$name"
+        st="$(_dsnd_cr_status "$name")"
+        if [[ "$st" == running ]]; then echo "Error: container $name is already running" >&2; rc=1; continue; fi
+        if [[ "$st" == created || ! -d "$(_dsnd_cr_rootfs "$name")" ]]; then _dsnd_materialize_one "$name" || { rc=1; continue; }; fi
+        _dsnd_cr_spawn_bg "$name" || { rc=1; continue; }
+        echo "$name"
+    done
+    return $rc
+}
+
+_dsnd_cr_stop_one() { # <name> <等待秒數> <手動停止 0|1> — 對整組 TERM → 等待 → KILL;chroot 模式回寫卷
+    local name="$1" t="$2" i=0
+    kill -CONT -- "-$M_PID" 2>/dev/null || true
+    if ((t > 0)); then
+        kill -TERM -- "-$M_PID" 2>/dev/null || true
+        while ((i < t * 10)) && kill -0 "$M_PID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    fi
+    if kill -0 "$M_PID" 2>/dev/null; then
+        kill -KILL -- "-$M_PID" 2>/dev/null
+        _dsnd_cr_write_exit "$name" 137
+    else
+        _dsnd_cr_write_exit "$name" 143
+    fi
+    M_MANUALLY_STOPPED="${3:-1}"
+    _dsnd_vol_sync_out "$name" "$(_dsnd_cr_rootfs "$name")"
+    if [[ "$M_AUTOREMOVE" == 1 ]]; then _dsnd_cr_remove "$name"; else _dsnd_cr_save "$name"; fi
+}
+
+dsnd_cmd_stop() { # docker stop [-t SECONDS] <name…>
+    local t=10 name st rc=0
+    local -a items=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -t | --time) t="$2"; shift ;;
+            -t?*) t="${1#-t}" ;;
+            --time=*) t="${1#*=}" ;;
+            -*) ;;
+            *) items+=("$1") ;;
+        esac
+        shift
+    done
+    [[ ${#items[@]} -gt 0 ]] || die '"docker stop" requires at least 1 argument'
+    for name in "${items[@]}"; do
+        name="$(_dsnd_cr_resolve "$name")" || { rc=1; continue; }
+        _dsnd_cr_load "$name"
+        st="$(_dsnd_cr_status "$name")"
+        [[ "$st" == running || "$st" == paused ]] && _dsnd_cr_stop_one "$name" "$t" 1
+        echo "$name"
+    done
+    return $rc
+}
+
+dsnd_cmd_kill() { # docker kill [-s SIGNAL] <name…>
+    local sig=KILL name rc=0 num
+    local -a items=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -s | --signal) sig="$2"; shift ;;
+            --signal=*) sig="${1#*=}" ;;
+            -*) ;;
+            *) items+=("$1") ;;
+        esac
+        shift
+    done
+    [[ ${#items[@]} -gt 0 ]] || die '"docker kill" requires at least 1 argument'
+    for name in "${items[@]}"; do
+        name="$(_dsnd_cr_resolve "$name")" || { rc=1; continue; }
+        _dsnd_cr_load "$name"
+        if [[ "$(_dsnd_cr_status "$name")" != running && "$(_dsnd_cr_status "$name")" != paused ]]; then
+            echo "Error: cannot kill container: $name: Container $name is not running" >&2
+            rc=1
+            continue
+        fi
+        kill -"$sig" -- "-$M_PID" 2>/dev/null || true
+        if [[ "$sig" =~ ^[0-9]+$ ]]; then num="$sig"; else num="$(kill -l "$sig" 2>/dev/null || echo 9)"; fi
+        _dsnd_cr_write_exit "$name" "$((128 + num))"
+    done
+    return $rc
+}
+
+dsnd_cmd_restart() { # docker restart [-t SECONDS] <name…>
+    local name rc=0
+    local -a names=()
+    dsnd_cmd_stop "$@" || rc=$?
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -t | --time) shift 2; continue ;;
+            -*) ;;
+            *) names+=("$1") ;;
+        esac
+        shift
+    done
+    for name in "${names[@]}"; do dsnd_cmd_start "$name" >/dev/null || rc=1; done
+    return $rc
+}
+
+dsnd_cmd_rm() { # docker rm [-f] [-v] <name…>
+    local force=0 name st rc=0 q
+    local -a items=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f | --force) force=1 ;;
+            -*) ;;
+            *) items+=("$1") ;;
+        esac
+        shift
+    done
+    [[ ${#items[@]} -gt 0 ]] || die '"docker rm" requires at least 1 argument'
+    for q in "${items[@]}"; do
+        name="$(_dsnd_cr_resolve "$q")" || { rc=1; continue; }
+        _dsnd_cr_load "$name"
+        st="$(_dsnd_cr_status "$name")"
+        if [[ "$st" == running || "$st" == paused ]]; then
+            if [[ "$force" == 1 ]]; then
+                _dsnd_cr_stop_one "$name" 0 1
+            else
+                echo "Error: cannot remove container \"/$name\": container is running: stop the container before removing or force remove" >&2
+                rc=1
+                continue
+            fi
+        fi
+        if [[ -d "$(_dsnd_cr_rootfs "$name")" ]]; then _dsnd_vol_sync_out "$name" "$(_dsnd_cr_rootfs "$name")"; fi
+        _dsnd_cr_remove "$name"
+        echo "$name"
+    done
+    return $rc
+}
+
+_dsnd_ps_match() { # <name> <status> <filter k=v…>
+    local name="$1" status="$2" f k v l hit
+    shift 2
+    for f in "$@"; do
+        k="${f%%=*}" v="${f#*=}"
+        case "$k" in
+            name) [[ "$name" == *"$v"* ]] || return 1 ;;
+            status) [[ "$status" == "$v" ]] || return 1 ;;
+            id) [[ "$M_ID" == "$v"* ]] || return 1 ;;
+            label)
+                hit=0
+                for l in ${M_LABELS[@]+"${M_LABELS[@]}"}; do [[ "$l" == "$v" || "$l" == "$v="* ]] && { hit=1; break; }; done
+                [[ "$hit" == 1 ]] || return 1
+                ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+_dsnd_ps_cmd() { # <no-trunc 0|1> <argv…> — docker ps 的 COMMAND 欄
+    local trunc="$1" s
+    shift
+    s="$*"
+    if [[ "$trunc" == 0 && ${#s} -gt 19 ]]; then printf '"%s…' "$s"; else printf '"%s"' "$s"; fi
+}
+
+_dsnd_ps_names() { # <all 0|1> <filter…> — 符合條件的容器名(依建立時間降冪)
+    local all="$1" name status line
+    local -a rows=()
+    shift
+    for name in $(_dsnd_cr_names); do
+        _dsnd_cr_load "$name" || continue
+        status="$(_dsnd_cr_status "$name")"
+        [[ "$all" == 1 || "$status" == running ]] || continue
+        _dsnd_ps_match "$name" "$status" "$@" || continue
+        rows+=("$M_CREATED_EPOCH $name")
+    done
+    (( ${#rows[@]} )) || return 0
+    while IFS= read -r line; do echo "${line#* }"; done < <(printf '%s\n' "${rows[@]}" | sort -rn)
+    return 0
+}
+
+_dsnd_ps_json() { # <name…> — docker ps --format 用的 JSON 陣列
+    local name status o l first
+    printf '['
+    first=1
+    for name in "$@"; do
+        _dsnd_cr_load "$name"
+        status="$(_dsnd_cr_status "$name")"
+        ((first)) || printf ','
+        first=0
+        o="{\"ID\":\"${M_ID:0:12}\",\"Names\":$(_dsnd_json_str "$name"),\"Image\":$(_dsnd_json_str "$M_IMAGE"),\"Command\":$(_dsnd_json_str "$(_dsnd_ps_cmd 0 "${M_COMMAND[@]}")"),\"CreatedAt\":$(_dsnd_json_str "$M_CREATED"),\"Status\":$(_dsnd_json_str "$(_dsnd_status_text "$name" "$status")"),\"State\":$(_dsnd_json_str "$status"),\"Ports\":\"\",\"Mounts\":\"\",\"Networks\":\"host\",\"Size\":\"0B\""
+        if [[ ${#M_LABELS[@]} -gt 0 ]]; then
+            o+=",\"Labels\":$(_dsnd_json_str "${M_LABELS[*]%,}")"
+            for l in "${M_LABELS[@]}"; do o+=",\"Label_${l%%=*}\":$(_dsnd_json_str "${l#*=}")"; done
+        else
+            o+=",\"Labels\":\"\""
+        fi
+        printf '%s}' "$o"
+    done
+    printf ']\n'
+}
+
+_dsnd_status_text() { # <name> <status> — docker ps 的 STATUS 欄
+    local name="$1" status="$2" code
+    case "$status" in
+        running) echo "Up $(_dsnd_ago "$(_dsnd_start_epoch "$name")")" ;;
+        paused) echo "Up $(_dsnd_ago "$(_dsnd_start_epoch "$name")") (Paused)" ;;
+        exited)
+            code="$(_dsnd_cr_exit_code "$name")"
+            echo "Exited ($code) $(_dsnd_ago "$(_dsnd_exit_epoch "$name")") ago"
+            ;;
+        *) echo "Created" ;;
+    esac
+}
+
+_dsnd_start_epoch() { # <name> — 容器本次啟動時間(退出記錄的時間或 meta 建立時間)
+    local f
+    f="$(_dsnd_cbase)/containers/$1/started"
+    [[ -r "$f" ]] && cut -d' ' -f1 "$f" || echo "$M_CREATED_EPOCH"
+}
+
+_dsnd_exit_epoch() { # <name> — 容器退出時間
+    local f e=''
+    f="$(_dsnd_cbase)/containers/$1/exit"
+    [[ -r "$f" ]] && read -r _ e <"$f"
+    echo "${e:-$M_CREATED_EPOCH}"
+}
+
+_dsnd_cr_json() { # <name> — docker inspect 形狀的 JSON 物件
+    local name="$1" status labels='{' k v
+    status="$(_dsnd_cr_status "$name")"
+    for k in ${M_LABELS[@]+"${M_LABELS[@]}"}; do
+        v="${k#*=}"; k="${k%%=*}"
+        labels+="$(_dsnd_json_str "$k"): $(_dsnd_json_str "$v"),"
+    done
+    [[ "$labels" == '{' ]] || labels="${labels%,}}"
+    printf '{"Id":"sha256:%s","Created":"%s","Path":%s,"Args":%s,"State":{"Status":"%s","Running":%s,"ExitCode":%s,"Pid":%s,"StartedAt":"%s","FinishedAt":"%s"},"Image":%s,"Name":%s,"RestartCount":0,"Driver":"dsnd-%s","Platform":"linux","Config":{"Hostname":%s,"Env":%s,"Image":%s,"Cmd":%s,"Entrypoint":[],"WorkingDir":%s,"User":%s,"Labels":%s},"HostConfig":{"NetworkMode":"host","RestartPolicy":{"Name":"%s","MaximumRetryCount":0},"Binds":%s,"Privileged":false},"NetworkSettings":{"Ports":{}},"Mounts":[]}\n' \
+        "$M_ID" "$M_CREATED" "$(_dsnd_json_str "${M_COMMAND[0]:-}")" "$(_dsnd_json_arr "${M_COMMAND[@]:1}")" \
+        "$status" "$([[ "$status" == running ]] && echo true || echo false)" "$([[ "$status" == exited ]] && _dsnd_cr_exit_code "$name" || echo 0)" \
+        "${M_PID:-0}" "$(_dsnd_iso "$(_dsnd_start_epoch "$name")")" "$([[ "$status" == exited ]] && _dsnd_iso "$(_dsnd_exit_epoch "$name")" || echo 0001-01-01T00:00:00Z)" \
+        "$(_dsnd_json_str "$M_IMAGE")" "$(_dsnd_json_str "/$name")" "$M_EXECUTOR" "$(_dsnd_json_str "$M_HOSTNAME")" "$(_dsnd_json_arr "${M_ENV[@]}")" \
+        "$(_dsnd_json_str "$M_IMAGE")" "$(_dsnd_json_arr "${M_COMMAND[@]}")" "$(_dsnd_json_str "$M_WD")" "$(_dsnd_json_str "$M_USER")" "$labels" \
+        "${M_RESTART:-no}" "$(_dsnd_json_binds)"
+}
+
+_dsnd_json_binds() { # 由 M_BINDS 組 "src:dst" JSON 陣列
+    local -a b=()
+    local i=0
+    while ((i + 1 < ${#M_BINDS[@]})); do b+=("${M_BINDS[i]}:${M_BINDS[i + 1]}"); i=$((i + 2)); done
+    _dsnd_json_arr ${b[@]+"${b[@]}"}
+}
+
+# shellcheck disable=SC2190  # 呼叫端(dsnd_compose)的關聯陣列 sel 造成誤判
+dsnd_cmd_ps() { # docker ps [-a] [-q] [-n N] [--no-trunc] [--filter k=v] [--format T]
+    local all=0 quiet=0 last=-1 trunc=0 fmt='' json
+    local -a filters=() sel=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a | --all) all=1 ;;
+            -q | --quiet) quiet=1 ;;
+            -n | --last | -l | --latest)
+                if [[ "$1" == -l || "$1" == --latest ]]; then last=1; else last="$2"; shift; fi ;;
+            --last=*) last="${1#*=}" ;;
+            --no-trunc) trunc=1 ;;
+            -s | --size) ;;
+            --filter | -f) filters+=("$2"); shift ;;
+            --filter=*) filters+=("${1#*=}") ;;
+            --format) fmt="$2"; shift ;;
+            --format=*) fmt="${1#*=}" ;;
+            *) die "unknown flag: $1" ;;
+        esac
+        shift
+    done
+    mapfile -t sel < <(_dsnd_ps_names "$all" ${filters[@]+"${filters[@]}"})
+    if [[ "$last" -ge 0 ]]; then sel=("${sel[@]:0:last}"); fi
+    [[ ${#sel[@]} -gt 0 ]] || sel=()
+    if [[ "$quiet" == 1 ]]; then
+        local name
+        for name in "${sel[@]}"; do _dsnd_cr_load "$name"; echo "$M_ID"; done
+        return 0
+    fi
+    if [[ -n "$fmt" ]]; then
+        json="$(_dsnd_ps_json ${sel[@]+"${sel[@]}"})"
+        _dsnd_fmt_output 'CONTAINER ID' "$json" "$fmt" && return 0
+    fi
+    {
+        local name line id
+        for name in "${sel[@]}"; do
+            _dsnd_cr_load "$name"
+            if [[ "$trunc" == 1 ]]; then id="$M_ID"; else id="${M_ID:0:12}"; fi
+            printf '%s\t%s\t%s\t%s\t%s\t\t%s\n' "$id" "$M_IMAGE" "$(_dsnd_ps_cmd "$trunc" "${M_COMMAND[@]}")" "$(_dsnd_ago "$M_CREATED_EPOCH")" "$(_dsnd_status_text "$name" "$(_dsnd_cr_status "$name")")" "$name"
+        done
+    } | _dsnd_print_table 'CONTAINER ID' IMAGE COMMAND CREATED STATUS PORTS NAMES
+    return 0
+}
+
+dsnd_cmd_inspect() { # docker inspect [-f T] [--type T] <name|image|volume…>
+    local fmt='' type='' o rc=0 real found name
+    local -a objs=() out=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f | --format) fmt="$2"; shift ;;
+            --format=*) fmt="${1#*=}" ;;
+            --type) type="$2"; shift ;;
+            --type=*) type="${1#*=}" ;;
+            -s | --size) ;;
+            --*) ;;
+            *) objs+=("$1") ;;
+        esac
+        shift
+    done
+    [[ ${#objs[@]} -gt 0 ]] || die '"docker inspect" requires at least 1 argument'
+    real="$(_dsnd_real_cli)" || real=''
+    for o in "${objs[@]}"; do
+        found=0
+        if [[ -z "$type" || "$type" == container ]]; then
+            if name="$(_dsnd_cr_resolve "$o" 2>/dev/null)"; then
+                _dsnd_cr_load "$name"
+                out+=("$(_dsnd_cr_json "$name")")
+                found=1
+            fi
+        fi
+        if [[ "$found" == 0 && ( -z "$type" || "$type" == image ) ]]; then
+            if [[ -n "$(dsnd_ml_find "$o" 2>/dev/null)" ]]; then
+                out+=("$(dsnd_ml_inspect_json "$(dsnd_ml_find "$o")")")
+                found=1
+            fi
+        fi
+        if [[ "$found" == 0 && ( -z "$type" || "$type" == volume ) ]]; then
+            if [[ -d "$(_dsnd_volroot)/$o" ]]; then
+                out+=("$(dsnd_vol_json "$o")")
+                found=1
+            fi
+        fi
+        if [[ "$found" == 0 ]]; then
+            if [[ -n "$real" ]]; then
+                "$real" inspect ${fmt:+--format "$fmt"} -- "$o" || rc=1
+            else
+                echo "Error: No such object: $o" >&2
+                rc=1
+            fi
+        fi
+    done
+    [[ ${#out[@]} -gt 0 ]] || return $rc
+    if [[ -n "$fmt" ]]; then
+        _dsnd_fmt_output 'ID' "[$(IFS=,; echo "${out[*]}")]" "$fmt" || rc=1
+    else
+        printf '[%s]\n' "$(IFS=,; echo "${out[*]}")" | jq . 2>/dev/null || printf '[%s]\n' "$(IFS=,; echo "${out[*]}")"
     fi
     return $rc
 }
 
-# ── chroot 容器管理兼容層(docker ps/stop/rm/logs 對應)──
-# 容器記錄:$DSND_CHROOT_ROOT/containers/<name>/meta.env;rootfs 在同層 runs/<name>
-_dsnd_cr_meta() { # <name> — 輸出 meta 檔路徑
-    local base="${DSND_CHROOT_ROOT:-/var/lib/dsnd-chroot}"
-    echo "$base/containers/$1/meta.env"
-}
-
-dsnd_cr_ps() {
-    local base="${DSND_CHROOT_ROOT:-/var/lib/dsnd-chroot}"
-    local d status
-    # meta.env 以大寫鍵寫入(NAME/IMAGE/PID/CREATED/LOG),source 後直接讀
-    # shellcheck disable=SC2034  # 由 meta.env source 注入
-    local NAME="" IMAGE="" PID="" CREATED="" LOG=""
-    printf '%-24s %-28s %-8s %-10s %s\n' NAME IMAGE PID STATUS CREATED
-    for d in "$base"/containers/*/; do
-        [[ -f "$d/meta.env" ]] || continue
-        NAME=""; IMAGE=""; PID=""; CREATED=""; LOG=""
-        # shellcheck disable=SC1090
-        # shellcheck disable=SC1091  # 動態路徑的 meta 狀態檔
-        . "$d/meta.env" 2>/dev/null || true
-        status="Exited"
-        if [[ -n "${PID:-}" ]] && kill -0 "$PID" 2>/dev/null; then
-            status="Running"
+dsnd_cmd_logs() { # docker logs [-f] [--tail N] <name>
+    local follow=0 n=-1 name='' tp
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f | --follow) follow=1 ;;
+            --tail) n="$2"; shift ;;
+            --tail=*) n="${1#*=}" ;;
+            -n) n="$2"; shift ;;
+            -n?*) n="${1#-n}" ;;
+            -t | --timestamps | --details) ;;
+            --since | --until) warn "docker logs:--since/--until 不支援,已忽略"; shift ;;
+            --since=* | --until=*) warn "docker logs:--since/--until 不支援,已忽略" ;;
+            --*) ;;
+            *) name="$1" ;;
+        esac
+        shift
+    done
+    [[ -n "$name" ]] || die '"docker logs" requires exactly 1 argument'
+    name="$(_dsnd_cr_resolve "$name")" || return 1
+    _dsnd_cr_load "$name"
+    [[ -f "$M_LOG" ]] || { echo "Error: 容器 $name 尚無日誌(尚未啟動)" >&2; return 1; }
+    ((n >= 0)) || n=all
+    local -a na=()
+    [[ "$n" == all ]] || na=(-n "$n")
+    if [[ "$follow" == 1 ]] && [[ "$(_dsnd_cr_status "$name")" == running ]]; then
+        if tail --help 2>&1 | grep -q -- '--pid'; then
+            tail "${na[@]}" --pid="$M_PID" -f "$M_LOG"
+        else
+            tail "${na[@]}" -f "$M_LOG" &
+            tp=$!
+            while kill -0 "$M_PID" 2>/dev/null; do sleep 1; done
+            kill "$tp" 2>/dev/null || true
         fi
-        printf '%-24s %-28s %-8s %-10s %s\n' "${NAME:-?}" "${IMAGE:-?}" "${PID:--}" "$status" "${CREATED:-?}"
+    else
+        tail "${na[@]}" "$M_LOG"
+    fi
+    return 0
+}
+
+# shellcheck disable=SC2178,SC2128  # 呼叫端同名區域陣列造成的誤判
+dsnd_cmd_exec() { # docker exec [-d] [-e K=V] [-u USER] [-w DIR] <name> <cmd…>
+    local detach=0 name='' u='' w=''
+    local -a envs=() cmd=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -d | --detach) detach=1 ;;
+            -e | --env) envs+=("$2"); shift ;;
+            --env=*) envs+=("${1#*=}") ;;
+            -u | --user) u="$2"; shift ;;
+            --user=*) u="${1#*=}" ;;
+            -w | --workdir) w="$2"; shift ;;
+            --workdir=*) w="${1#*=}" ;;
+            -*) ;;
+            *) if [[ -z "$name" ]]; then name="$1"; else cmd=("$@"); break; fi ;;
+        esac
+        shift
+    done
+    [[ -n "$name" && ${#cmd[@]} -gt 0 ]] || die '"docker exec" requires at least 2 arguments'
+    _dsnd_cr_load "$(_dsnd_cr_resolve "$name")" || die "Error: No such container: $name"
+    [[ "$(_dsnd_cr_status "$name")" == running ]] || die "Error: container $name is not running"
+    [[ -n "$u" ]] && M_USER="$u"
+    [[ -n "$w" ]] && M_WD="$w"
+    M_ENV+=("${envs[@]}")
+    _dsnd_cr_exec_args "$name"
+    if [[ "$detach" == 1 ]]; then
+        _dsnd_bg_spawn "$M_LOG" /dev/null env -i "${EXEC_ENV[@]}" "${EXEC_CMD[@]}" "${cmd[@]}"
+    else
+        env -i "${EXEC_ENV[@]}" "${EXEC_CMD[@]}" "${cmd[@]}"
+    fi
+}
+
+dsnd_cmd_top() { # docker top <name>
+    local name p f pgrp
+    local -a pids=()
+    name="$(_dsnd_cr_resolve "${1:?}")" || return 1
+    _dsnd_cr_load "$name"
+    [[ "$(_dsnd_cr_status "$name")" == running ]] || die "Error: container $name is not running"
+    for p in /proc/[0-9]*; do
+        f="$(cat "$p/stat" 2>/dev/null)" || continue
+        f="${f##*) }"
+        read -r _ _ pgrp _ <<<"$f"
+        [[ "$pgrp" == "$M_PID" ]] && pids+=("${p#/proc/}")
+    done
+    printf '%-8s %-6s %-6s %-2s %-6s %-8s %-8s %s\n' UID PID PPID C STIME TTY TIME CMD
+    [[ ${#pids[@]} -gt 0 ]] && ps -o user,pid,ppid,c,stime,tty,time,args --no-headers -p "$(IFS=,; echo "${pids[*]}")"
+    return 0
+}
+
+# shellcheck disable=SC2178,SC2128  # 呼叫端同名區域陣列造成的誤判
+dsnd_cmd_cp() { # docker cp <src> <dst> — name:/path ↔ 宿主路徑;'-' = stdin/stdout
+    local a="${1:?}" b="${2:?}" name cpath hpath toc=0 real hdir
+    if [[ "$a" == *:* ]]; then name="${a%%:*}"; cpath="/${a#*:}"; hpath="$b"; else toc=1; name="${b%%:*}"; cpath="/${b#*:}"; hpath="$a"; fi
+    name="$(_dsnd_cr_resolve "$name")" || return 1
+    _dsnd_cr_load "$name"
+    real="$(_dsnd_cp_resolve "$(_dsnd_cr_rootfs "$name")" "$cpath")"
+    [[ -e "$real" ]] || die "Error: could not find $a in container $name"
+    if [[ "$toc" == 0 ]]; then
+        hdir="$(dirname "$hpath")"
+        if [[ "$hpath" == - ]]; then tar -C "$(dirname "$real")" -cf - "$(basename "$real")"
+        else mkdir -p "$hdir"; cp -a "$real" "$hpath"; fi
+    else
+        if [[ "$a" == - ]]; then tar -C "$(dirname "$real")" -xf -
+        else mkdir -p "$real"; cp -a "$hpath/." "$real/"; fi
+    fi
+    return 0
+}
+
+_dsnd_cp_resolve() { # <rootfs> <容器內路徑> — proot 模式依掛載轉址,否則 rootfs + 路徑
+    local r="$1" c="$2" i=0 src dst best='' bsrc=''
+    while ((i + 1 < ${#M_BINDS[@]})); do
+        src="${M_BINDS[i]}" dst="${M_BINDS[i + 1]}"
+        if [[ "$c" == "$dst" || "$c" == "$dst"/* ]]; then
+            if [[ ${#dst} -gt ${#best} ]]; then best="$dst"; bsrc="$src"; fi
+        fi
+        i=$((i + 2))
+    done
+    if [[ -n "$best" ]]; then echo "$bsrc${c#"$best"}"; else echo "$r$c"; fi
+}
+
+_dsnd_cp_resolve_chroot() { _dsnd_cp_resolve "$@"; }
+
+dsnd_cmd_wait() { # docker wait <name…>
+    local name rc=0
+    for name in "$@"; do
+        name="$(_dsnd_cr_resolve "$name")" || { rc=1; continue; }
+        _dsnd_cr_load "$name"
+        while [[ "$(_dsnd_cr_status "$name")" == running || "$(_dsnd_cr_status "$name")" == paused ]]; do sleep 1; done
+        _dsnd_cr_exit_code "$name"
+    done
+    return $rc
+}
+
+dsnd_cmd_pause() { # docker pause <name…>
+    local name rc=0
+    for name in "$@"; do
+        name="$(_dsnd_cr_resolve "$name")" || { rc=1; continue; }
+        _dsnd_cr_load "$name"
+        kill -STOP -- "-$M_PID" 2>/dev/null || { echo "Error: container $name is not running" >&2; rc=1; continue; }
+        echo "$name"
+    done
+    return $rc
+}
+
+dsnd_cmd_unpause() { # docker unpause <name…>
+    local name rc=0
+    for name in "$@"; do
+        name="$(_dsnd_cr_resolve "$name")" || { rc=1; continue; }
+        _dsnd_cr_load "$name"
+        kill -CONT -- "-$M_PID" 2>/dev/null || { echo "Error: container $name is not running" >&2; rc=1; continue; }
+        echo "$name"
+    done
+    return $rc
+}
+
+dsnd_cmd_update() { # docker update [--restart 策略] <name…>
+    local name rc=0 policy=''
+    local -a names=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --restart) policy="$2"; shift ;;
+            --restart=*) policy="${1#*=}" ;;
+            -*) ;;
+            *) names+=("$1") ;;
+        esac
+        shift
+    done
+    for name in "${names[@]}"; do
+        name="$(_dsnd_cr_resolve "$name")" || { rc=1; continue; }
+        _dsnd_cr_load "$name"
+        [[ -n "$policy" ]] && M_RESTART="$policy"
+        _dsnd_cr_save "$name"
+        echo "$name"
+    done
+    return $rc
+}
+
+# shellcheck disable=SC2178,SC2128  # 呼叫端同名區域陣列造成的誤判
+dsnd_cmd_export() { # docker export [-o FILE] <name>
+    local out='' name
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -o | --output) out="$2"; shift ;;
+            --output=*) out="${1#*=}" ;;
+            *) name="$1" ;;
+        esac
+        shift
+    done
+    name="$(_dsnd_cr_resolve "${name:?}")" || return 1
+    _dsnd_cr_load "$name"
+    if [[ -n "$out" ]]; then tar -C "$(_dsnd_cr_rootfs "$name")" -cf "$out" .; else tar -C "$(_dsnd_cr_rootfs "$name")" -cf - .; fi
+}
+
+dsnd_cmd_prune() { # docker container prune [-f]
+    local f=0 name rc=0 ans
+    [[ "${1:-}" == -f || "${1:-}" == --force ]] && f=1
+    local -a dead=()
+    for name in $(_dsnd_cr_names); do
+        _dsnd_cr_load "$name"
+        [[ "$(_dsnd_cr_status "$name")" == exited ]] && dead+=("$name")
+    done
+    [[ ${#dead[@]} -gt 0 ]] || { echo "Total reclaimed space: 0B"; return 0; }
+    if [[ "$f" != 1 ]]; then
+        printf 'WARNING! This will remove all stopped containers.\nAre you sure you want to continue? [y/N] '
+        read -r ans
+        [[ "$ans" == y || "$ans" == Y ]] || return 1
+    fi
+    printf 'Deleted Containers:\n'
+    for name in "${dead[@]}"; do _dsnd_cr_remove "$name"; echo "(id) $name"; done
+    echo "Total reclaimed space: 0B"
+    return 0
+}
+
+dsnd_cmd_stats() { # docker stats [--no-stream] [name…]
+    local stream=1 name rss pids t1 t2 cpu memt
+    local -a names=() rows=()
+    [[ "${1:-}" == --no-stream ]] && { stream=0; shift; }
+    if [[ $# -gt 0 ]]; then
+        for name in "$@"; do names+=("$(_dsnd_cr_resolve "$name")"); done
+    else
+        mapfile -t names < <(_dsnd_ps_names 0)
+    fi
+    memt="$(awk '/^MemTotal/ {print $2}' /proc/meminfo 2>/dev/null)" || true
+    while :; do
+        rows=()
+        for name in "${names[@]}"; do
+            _dsnd_cr_load "$name"
+            if [[ "$(_dsnd_cr_status "$name")" == running ]]; then
+                read -r rss pids t1 < <(_dsnd_stat_group "$M_PID")
+                if [[ "$stream" == 1 ]]; then sleep 1; read -r _ _ t2 < <(_dsnd_stat_group "$M_PID"); else t2="$t1"; fi
+                cpu="$(awk -v a="$t1" -v b="$t2" -v c="$(getconf CLK_TCK 2>/dev/null || echo 100)" 'BEGIN {printf "%.2f", (b - a) * 100 / c}')"
+            else
+                rss=0 pids=0 cpu=0
+            fi
+            rows+=("$(printf '%s\t%s\t%s%%\t%s / %s\t%s%%\t0B / 0B\t0B / 0B\t%s' "${M_ID:0:12}" "$name" "$cpu" \
+                "$(_dsnd_human_kb $((rss / 1024)))" "$(_dsnd_human_kb $((${memt:-0} / 1024)))" \
+                "$(awk -v m="$rss" -v t="${memt:-0}" 'BEGIN {printf "%.2f", t ? m * 100 / t : 0}')" "$pids")")
+        done
+        { printf 'CONTAINER ID\tNAME\tCPU %%\tMEM USAGE / LIMIT\tMEM %%\tNET I/O\tBLOCK I/O\tPIDS\n'; printf '%s\n' "${rows[@]}"; } | _dsnd_table_tab
+        [[ "$stream" == 1 ]] || break
     done
     return 0
 }
 
-dsnd_cr_stop() { # <name>
-    local meta
-    meta="$(_dsnd_cr_meta "${1:?用法:docker-nosystemd stop <容器名>}")"
-    [[ -f "$meta" ]] || die "找不到容器:$1(以 docker-nosystemd ps 查看)"
-    local pid=""
-    # shellcheck disable=SC1090
-    . "$meta" 2>/dev/null || true
-    pid="${PID:-}"
-    [[ -n "$pid" ]] || die "容器 $1 無 PID 記錄(非 -d 容器?)"
-    if ! kill -0 "$pid" 2>/dev/null; then
-        log "容器 $1 已不在運行(PID $pid)"
-        return 0
-    fi
-    kill "$pid" 2>/dev/null || true
-    local i
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 0.5
+_dsnd_stat_group() { # <pgid> — 進程組的 RSS 總和(kB)、進程數、CPU tick 總和
+    local p f pgrp v rss=0 n=0 tick=0
+    for p in /proc/[0-9]*; do
+        f="$(cat "$p/stat" 2>/dev/null)" || continue
+        f="${f##*) }"
+        read -r _ _ pgrp _ _ _ _ _ _ _ _ utime stime _ <<<"$f"
+        [[ "$pgrp" == "$1" ]] || continue
+        n=$((n + 1))
+        v="$(awk '/^VmRSS/ {print $2}' "$p/status" 2>/dev/null)" || true
+        rss=$((rss + ${v:-0}))
+        tick=$((tick + ${utime:-0} + ${stime:-0}))
     done
-    if kill -0 "$pid" 2>/dev/null; then
-        kill -KILL "$pid" 2>/dev/null || true
-    fi
-    log "容器 $1 已停止(PID $pid)"
+    echo "$rss $n $tick"
+}
+
+dsnd_cmd_rename() { # docker rename <old> <new>
+    local base old new
+    old="$(_dsnd_cr_resolve "${1:?}")" || return 1
+    new="${2:?}"
+    _dsnd_cr_valid_name "$new" || die "Error: invalid container name $new"
+    base="$(_dsnd_cbase)"
+    [[ ! -e "$base/containers/$new" ]] || die "Error: 容器名已存在:/$new"
+    _dsnd_cr_load "$old"
+    mv "$base/containers/$old" "$base/containers/$new"
+    [[ -d "$base/runs/$old" ]] && mv "$base/runs/$old" "$base/runs/$new"
+    [[ -f "$base/logs/$old.log" ]] && mv -f "$base/logs/$old.log" "$base/logs/$new.log"
+    M_NAME="$new"
+    M_LOG="$base/logs/$new.log"
+    _dsnd_cr_save "$new"
     return 0
 }
 
-dsnd_cr_rm() { # <name>
-    local base="${DSND_CHROOT_ROOT:-/var/lib/dsnd-chroot}"
-    local name="${1:?用法:docker-nosystemd rm <容器名>}"
-    local crdir="$base/containers/$name"
-    [[ -f "$crdir/meta.env" ]] || die "找不到容器:$name(以 docker-nosystemd ps 查看)"
-    local pid=""
-    # shellcheck disable=SC1090
-    # shellcheck disable=SC1091  # 動態路徑的 meta 狀態檔
-    . "$crdir/meta.env" 2>/dev/null || true
-    pid="${PID:-}"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-        kill "$pid" 2>/dev/null || true
-        sleep 1
-        kill -KILL "$pid" 2>/dev/null || true
-    fi
-    rm -rf "$crdir" "$base/runs/$name"
-    log "容器 $name 已刪除(含其 rootfs;映像庫不受影響)"
+_dsnd_cr_autostart() { # 依 --restart 策略重放未運行的容器(always / unless-stopped)
+    local name st
+    for name in $(_dsnd_cr_names); do
+        _dsnd_cr_load "$name" || continue
+        case "$M_RESTART" in always | unless-stopped) ;; *) continue ;; esac
+        [[ "$M_RESTART" == unless-stopped && "$M_MANUALLY_STOPPED" == 1 ]] && continue
+        st="$(_dsnd_cr_status "$name")"
+        [[ "$st" == running ]] && continue
+        dsnd_cmd_start "$name" >/dev/null 2>&1 || warn "自動重啟容器失敗:$name"
+    done
     return 0
 }
 
-dsnd_cr_logs() { # <name> [lines]
-    local meta
-    meta="$(_dsnd_cr_meta "${1:?用法:docker-nosystemd logs <容器名> [行數]}")"
-    [[ -f "$meta" ]] || die "找不到容器:$1(以 docker-nosystemd ps 查看)"
-    local logfile="" pid=""
-    # shellcheck disable=SC1090
-    . "$meta" 2>/dev/null || true
-    logfile="${LOG:-}"
-    [[ -n "$logfile" && -f "$logfile" ]] || die "容器 $1 無日誌檔($logfile)"
-    local n="${2:-50}"
-    tail -n "$n" -- "$logfile"
-    return 0
-}
+# 舊名稱相容(內部與既有呼叫端沿用)
+do_scrub_run() { dsnd_cmd_run "$@"; }
+dsnd_cr_ps() { dsnd_cmd_ps "$@"; }
+dsnd_cr_stop() { dsnd_cmd_stop "$@"; }
+dsnd_cr_rm() { dsnd_cmd_rm "$@"; }
+dsnd_cr_logs() { dsnd_cmd_logs "$@"; }
 
 # ── 無掛載模式(mountless):skopeo + umoci + chroot,繞過 dockerd 層存儲 ──
 # 適用於無 CAP_SYS_ADMIN 且無 user namespace 的容器:graphdriver(chrootarchive unshare)與
@@ -1180,50 +2357,151 @@ _dsnd_ml_has() { # <ref> — 庫內是否有此映像(refs 有記錄才算)
     [[ -f "$(_dsnd_ml_root)/refs/$(_dsnd_img_safe "$(_dsnd_ref_norm "$1")")" ]]
 }
 
-# 部署無掛載模式(DSND_INSTALL_MOUNTLESS=1 強制):裝 skopeo/umoci + docker 包裝;
+# 部署無掛載模式(DSND_INSTALL_MOUNTLESS=1 強制):裝 skopeo/umoci(必要)、proot/jq(選配),接管 docker 指令;
 # 失敗僅 warn 並回傳非零(增益功能,不得讓 install 失敗)
 install_mountless_tools() {
     if [[ "${DSND_INSTALL_MOUNTLESS:-0}" != "1" ]] && ! mountless_needed; then
         return 0
     fi
-    local -a missing=()
+    local -a missing=() opt=()
     command -v "${DSND_SKOPEO_BIN:-skopeo}" >/dev/null 2>&1 || missing+=(skopeo)
     command -v "${DSND_UMOCI_BIN:-umoci}" >/dev/null 2>&1 || missing+=(umoci)
+    if ! _dsnd_proot_ok; then
+        if _dsnd_chroot_ok; then opt+=(proot); else missing+=(proot); fi
+    fi
+    command -v jq >/dev/null 2>&1 || opt+=(jq)
     if (( ${#missing[@]} > 0 )); then
         log "安裝無掛載模式工具:${missing[*]}"
         dsnd_pkg_install "${missing[@]}" || true
+    fi
+    if (( ${#opt[@]} > 0 )); then
+        log "安裝選配工具(失敗僅降級):${opt[*]}"
+        dsnd_pkg_install "${opt[@]}" || warn "選配工具安裝失敗:${opt[*]}(改用 chroot 執行器;docker compose 需 jq)"
     fi
     if ! command -v "${DSND_SKOPEO_BIN:-skopeo}" >/dev/null 2>&1 \
         || ! command -v "${DSND_UMOCI_BIN:-umoci}" >/dev/null 2>&1; then
         warn "skopeo/umoci 安裝失敗,無掛載模式未部署(此環境 docker pull/run 仍不可用)"
         return 1
     fi
+    if [[ "$(unset DSND_EXECUTOR; _dsnd_executor_pick)" == none ]]; then
+        warn "docker pull 可用,但 docker run 無法啟動容器 — $(_dsnd_no_executor_msg)"
+    fi
     local bindir="${DSND_BIN_DIR:-/usr/local/bin}"
     mkdir -p "$bindir"
-    _dsnd_write_docker_wrapper "$bindir" "無掛載映像庫 skopeo+umoci" pull \
-        'command -v skopeo >/dev/null 2>&1 && command -v umoci >/dev/null 2>&1' '|images|rmi'
     DSND_MOUNTLESS_ACTIVE=1
-    log "docker 包裝已部署:$bindir/docker(pull/images/rmi/run/ps/rm/stop/logs 轉發無掛載模式)"
-    log "注意:無掛載模式不支援 docker compose/端口映射;docker pull 後以 docker run 啟動"
+    _dsnd_docker_takeover "$bindir" || true
+    log "docker 指令已接管:pull/run/create/ps/stop/rm/logs/images/volume/compose 由無掛載模式處理,其餘交真實 docker"
+    _dsnd_takeover_verify || true
 }
 
-dsnd_ml_pull() { # <image>[:tag] — skopeo 下載到無掛載映像庫(不經 dockerd)
-    [[ $# -ge 1 && -n "$1" ]] || die "用法:docker-nosystemd pull <image>[:tag]"
-    local ref arch
+# 寫 docker CLI 包裝(POSIX sh):docker 相容子命令轉發 docker-nosystemd,其餘交真實 CLI。
+# 標記行供接管、自癒與 doctor 判別;不設工具 guard(缺工具由 docker-nosystemd 回報)。
+_dsnd_write_mountless_wrapper() { # <path> <real_cli> <bindir>
+    cat >"$1" <<WRAPPER
+#!/bin/sh
+# BEGIN docker-nosystemd
+# DSND-MODE: mountless
+REAL=\${DSND_REAL_DOCKER:-$2}
+DSND=\${DSND_BIN_DIR:-$3}/docker-nosystemd
+[ -x "\$DSND" ] || exec "\$REAL" "\$@"
+case "\$1" in
+    pull|run|create|ps|rm|start|restart|kill|exec|inspect|logs|stop|top|cp|rename|wait|port|stats|pause|unpause|update|export|events|diff|commit|attach|images|rmi|image|save|load|tag|system|container|volume|compose)
+        exec "\$DSND" "\$@" ;;
+esac
+exec "\$REAL" "\$@"
+WRAPPER
+    chmod +x "$1"
+}
+
+# 找 PATH 上第一個「非包裝」的 docker(真實 CLI);找不到回傳 1
+_dsnd_find_real_docker() { # <bindir>
+    local IFS=':' d p
+    for d in $PATH; do
+        [[ "$d" == "$1" ]] && continue
+        p="$d/docker"
+        [[ -f "$p" && -x "$p" ]] || continue
+        grep -qs 'BEGIN docker-nosystemd' "$p" && continue
+        printf '%s\n' "$p"
+        return 0
+    done
+    return 1
+}
+
+# 真實 docker CLI 搬到 $home/docker,原路徑與 $bindir/docker 都換成包裝:
+# bash 指令快取與 PATH 順序從此都不影響(冪等;套件升級把真實檔回復時重跑即可)
+_dsnd_docker_takeover() { # <bindir>
+    local bindir="${1:-${DSND_BIN_DIR:-/usr/local/bin}}"
+    local home="${DSND_REAL_DOCKER_HOME:-/usr/local/lib/docker-nosystemd}"
+    local real target
+    if real="$(_dsnd_find_real_docker "$bindir")"; then
+        target="$real"
+        command -v realpath >/dev/null 2>&1 && target="$(realpath "$real")"
+        mkdir -p "$home"
+        mv -f "$target" "$home/docker" || { warn "無法搬移真實 docker CLI($target),略過接管"; return 1; }
+        [[ "$target" == "$real" ]] || rm -f "$real"
+        printf '%s\n' "$real" >"$home/takenover"
+    elif [[ -x "$home/docker" ]]; then
+        real="$(head -n 1 "$home/takenover" 2>/dev/null)"
+        real="${real:-$bindir/docker}"
+    else
+        warn "找不到真實 docker CLI,略過指令接管"
+        return 1
+    fi
+    _dsnd_write_mountless_wrapper "$real" "$home/docker" "$bindir"
+    _dsnd_write_mountless_wrapper "$bindir/docker" "$home/docker" "$bindir"
+    log "docker 指令接管:真實 CLI 移至 $home/docker,($real)改為包裝"
+}
+
+# 以預設 PATH 驗證 docker 指令會解析到包裝(DSND_VERIFY_PATH 可覆寫供測試)
+_dsnd_takeover_verify() {
+    local p
+    p="$(env -i PATH="${DSND_VERIFY_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}" \
+        sh -c 'command -v docker' 2>/dev/null)" || true
+    if [[ -n "$p" ]] && grep -qs 'DSND-MODE: mountless' "$p"; then
+        log "docker 指令攔截已生效:$p(同一 shell 先前執行過 docker 者,請先執行 hash -r)"
+        return 0
+    fi
+    warn "docker 指令攔截未生效:預設 PATH 下 docker 解析為 '${p:-找不到}'"
+    return 1
+}
+
+# do_start 尾端掛鉤:包裝被套件升級蓋掉時重新接管;依 --restart 策略重放容器
+_dsnd_start_hooks() {
+    local bindir="${DSND_BIN_DIR:-/usr/local/bin}"
+    grep -qs 'DSND-MODE: mountless' "$bindir/docker" 2>/dev/null || return 0
+    DSND_MOUNTLESS_ACTIVE=1
+    _dsnd_docker_takeover "$bindir" || true
+    _dsnd_cr_autostart || true
+}
+
+# <image>[:tag] [quiet] — skopeo 下載到無掛載映像庫(不經 dockerd),輸出仿 docker pull
+dsnd_ml_pull() {
+    [[ $# -ge 1 && -n "$1" ]] || die "用法:docker pull <image>[:tag]"
+    local ref arch quiet="${2:-0}" skopeobin="${DSND_SKOPEO_BIN:-skopeo}"
+    local dir tmp repo tag path old new
+    local -a qflag=()
     ref="$(_dsnd_ref_norm "$1")"
     arch="$(_dsnd_goarch)"
-    local skopeobin="${DSND_SKOPEO_BIN:-skopeo}"
     if ! command -v "$skopeobin" >/dev/null 2>&1 || ! command -v "${DSND_UMOCI_BIN:-umoci}" >/dev/null 2>&1; then
         die "skopeo/umoci 不可用;請重新執行 docker-nosystemd install(或手動安裝 skopeo umoci)"
     fi
-    local dir tmp
     dir="$(dsnd_ml_imgdir "$ref")"
     tmp="$dir.tmp"
+    repo="${ref%:*}"
+    tag="${ref##*:}"
+    (( quiet )) && qflag=(--quiet)
     mkdir -p "$(_dsnd_ml_root)/images"
     rm -rf "$tmp"
-    log "下載映像到無掛載映像庫(不經 dockerd):$ref"
+    old="$(_dsnd_oci_digests "$dir" 2>/dev/null)" || true
+    if (( ! quiet )); then
+        [[ "$1" == "$ref" ]] || printf 'Using default tag: latest\n'
+        path="$repo"
+        [[ "$path" == */* ]] && case "${path%%/*}" in *.* | *:* | localhost) path="${path#*/}" ;; esac
+        [[ "$path" == */* ]] || path="library/$path"
+        printf '%s: Pulling from %s\n' "$tag" "$path"
+    fi
     # 僅取本機平台(否則多架構 manifest 會整份下載);先落 .tmp,成功才取代舊映像
-    if ! "$skopeobin" copy --override-arch "$arch" --override-os linux \
+    if ! "$skopeobin" copy "${qflag[@]}" --override-arch "$arch" --override-os linux \
         "docker://$ref" "oci:$tmp:img"; then
         rm -rf "$tmp"
         die "skopeo 下載失敗:$ref(庫內舊映像未更動)"
@@ -1231,34 +2509,391 @@ dsnd_ml_pull() { # <image>[:tag] — skopeo 下載到無掛載映像庫(不經 d
     rm -rf "$dir"
     mv "$tmp" "$dir"
     mkdir -p "$(_dsnd_ml_root)/refs"
-    printf '%s\n' "$ref" > "$(_dsnd_ml_root)/refs/$(_dsnd_img_safe "$ref")"
-    log "完成:$ref 已存入 $dir(docker run 時以 umoci 解包 + chroot 執行)"
+    printf '%s\n' "$ref" >"$(_dsnd_ml_root)/refs/$(_dsnd_img_safe "$ref")"
+    new="$(_dsnd_oci_digests "$dir")" || true
+    if (( quiet )); then
+        printf '%s\n' "${new%% *}"
+    else
+        printf 'Digest: %s\n' "${new%% *}"
+        if [[ -n "$old" && "$old" == "$new" ]]; then
+            printf 'Status: Image is up to date for %s\n' "$ref"
+        else
+            printf 'Status: Downloaded newer image for %s\n' "$ref"
+        fi
+    fi
 }
 
-dsnd_ml_images() { # 列出無掛載映像庫
-    local refs_dir f safe
-    refs_dir="$(_dsnd_ml_root)/refs"
-    printf '%-48s %s\n' "REF" "SIZE"
-    [[ -d "$refs_dir" ]] || return 0
-    for f in "$refs_dir"/*; do
+# <imgdir> — 輸出 <manifest digest> <config digest>;任一缺則回傳 1
+_dsnd_oci_digests() {
+    local m c
+    m="$(grep -oE 'sha256:[0-9a-f]{64}' "$1/index.json" 2>/dev/null | head -n 1)"
+    [[ -n "$m" ]] || return 1
+    c="$(sed -n '/"config"/,$p' "$1/blobs/sha256/${m#sha256:}" 2>/dev/null | grep -oE 'sha256:[0-9a-f]{64}' | head -n 1)"
+    [[ -n "$c" ]] || return 1
+    printf '%s %s\n' "$m" "$c"
+}
+
+dsnd_cmd_pull() { # docker pull [-q] [--platform …] <image>…
+    local quiet=0 ref
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -q | --quiet) quiet=1 ;;
+            --platform) shift ;;
+            --platform=*) ;;
+            -a | --all-tags) die "docker pull:無掛載模式不支援 --all-tags" ;;
+            --) shift; break ;;
+            -*) die "unknown flag: $1" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    [[ $# -ge 1 ]] || die "docker pull requires at least 1 argument"
+    for ref in "$@"; do
+        dsnd_ml_pull "$ref" "$quiet"
+    done
+}
+
+# <ref|ID 前綴> — 解析成映像庫 ref;找不到輸出空、回傳 1
+dsnd_ml_find() {
+    local q="$1" f ref d
+    local root
+    root="$(_dsnd_ml_root)"
+    [[ -d "$root/refs" ]] || return 1
+    q="$(_dsnd_ref_norm "$q")"
+    for f in "$root"/refs/*; do
         [[ -e "$f" ]] || continue
-        safe="$(basename "$f")"
-        printf '%-48s %s\n' "$(cat "$f" 2>/dev/null)" \
-            "$(du -sh "$(_dsnd_ml_root)/images/$safe" 2>/dev/null | cut -f1)"
+        ref="$(head -n 1 "$f")"
+        [[ "$ref" == "$q" ]] && {
+            printf '%s\n' "$ref"
+            return 0
+        }
+    done
+    for f in "$root"/refs/*; do
+        [[ -e "$f" ]] || continue
+        d="$(_dsnd_oci_digests "$root/images/$(basename "$f")")" || continue
+        d="${d##* }"
+        [[ "${d#sha256:}" == "$1"* || "$d" == "$1"* ]] || continue
+        printf '%s\n' "$(head -n 1 "$f")"
+        return 0
+    done
+    return 1
+}
+
+# <ref> — 引用此映像的容器名(每行一個)
+_dsnd_ml_users() {
+    local n
+    for n in $(_dsnd_cr_names); do
+        _dsnd_cr_load "$n" || continue
+        [[ "${M_IMAGE:-}" == "$1" ]] && printf '%s\n' "$n"
     done
     return 0
 }
 
-dsnd_ml_rmi() { # <image>[:tag] — 自無掛載映像庫刪除
-    [[ $# -ge 1 && -n "$1" ]] || die "用法:docker-nosystemd rmi <image>[:tag]"
-    local ref safe
-    ref="$(_dsnd_ref_norm "$1")"
-    safe="$(_dsnd_img_safe "$ref")"
-    [[ -f "$(_dsnd_ml_root)/refs/$safe" ]] || die "找不到映像:$ref(以 docker-nosystemd images 查看)"
-    rm -rf "$(_dsnd_ml_root)/images/$safe" "$(_dsnd_ml_root)/refs/$safe"
-    log "映像 $ref 已刪除(已解出的容器 rootfs 不受影響,以 docker rm 清理)"
+# <safe> — 真實目錄被刪時改掛到其他仍存在的 tag(其餘符號連結一併轉向)
+_dsnd_ml_promote() {
+    local safe="$1" imgdir f new='' b
+    imgdir="$(_dsnd_ml_root)/images"
+    for f in "$imgdir"/*; do
+        [[ -L "$f" && "$(readlink "$f")" == "$safe" ]] && {
+            new="${f##*/}"
+            break
+        }
+    done
+    if [[ -n "$new" ]]; then
+        mv -f "$imgdir/$safe" "$imgdir/$new"
+        for f in "$imgdir"/*; do
+            [[ -L "$f" ]] || continue
+            b="$(readlink "$f")"
+            [[ "$b" == "$safe" ]] && ln -sfn "$new" "$f"
+        done
+    else
+        rm -rf -- "${imgdir:?}/${safe:?}"
+    fi
 }
 
+dsnd_cmd_rmi() { # docker rmi [-f] <image>… — 仿 docker rmi(Untagged:/Deleted:)
+    local force=0 q ref safe real d
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f | --force) force=1 ;;
+            --no-prune) ;;
+            --) shift; break ;;
+            -*) die "unknown flag: $1" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    [[ $# -ge 1 ]] || die "docker rmi requires at least 1 argument"
+    for q in "$@"; do
+        ref="$(dsnd_ml_find "$q")" || die "Error: No such image: $q"
+        if (( ! force )) && [[ -n "$(_dsnd_ml_users "$ref")" ]]; then
+            die "Error: conflict: unable to remove repository reference \"$ref\" (must force) - container $(_dsnd_ml_users "$ref" | head -n 1) is using its referenced image"
+        fi
+        safe="$(_dsnd_img_safe "$ref")"
+        real="$(_dsnd_ml_root)/images/$safe"
+        printf 'Untagged: %s\n' "$ref"
+        rm -f "$(_dsnd_ml_root)/refs/$safe"
+        if [[ -L "$real" ]]; then
+            rm -f "$real"
+        else
+            d="$(_dsnd_oci_digests "$real")" || d=''
+            printf 'Deleted: %s\n' "${d##* }"
+            _dsnd_ml_promote "$safe"
+        fi
+    done
+}
+
+dsnd_cmd_tag() { # docker tag SRC DST — 別名 ref 指向同一份 OCI layout
+    [[ $# -eq 2 ]] || die "docker tag requires exactly 2 arguments"
+    local ref dst real
+    ref="$(dsnd_ml_find "$1")" || die "Error: No such image: $1"
+    dst="$(_dsnd_ref_norm "$2")"
+    printf '%s\n' "$dst" >"$(_dsnd_ml_root)/refs/$(_dsnd_img_safe "$dst")"
+    real="$(_dsnd_ml_root)/images/$(_dsnd_img_safe "$ref")"
+    [[ -L "$real" ]] && real="$(_dsnd_ml_root)/images/$(readlink "$real")"
+    ln -sfn "${real##*/}" "$(_dsnd_ml_root)/images/$(_dsnd_img_safe "$dst")"
+}
+
+# <ref> — 同一映像的全部 ref(JSON 字串陣列)
+_dsnd_ml_repotags_json() {
+    local dir f
+    dir="$(_dsnd_ml_root)/images/$(_dsnd_img_safe "$1")"
+    local -a out=()
+    for f in "$(_dsnd_ml_root)"/refs/*; do
+        [[ -e "$f" ]] || continue
+        [[ "$(readlink -f "$(_dsnd_ml_root)/images/$(basename "$f")" 2>/dev/null)" == "$(readlink -f "$dir" 2>/dev/null)" ]] || continue
+        out+=("$(head -n 1 "$f")")
+    done
+    _dsnd_json_arr "${out[@]}"
+}
+
+# <ref> — 仿 docker image inspect 的 JSON(單一物件)
+dsnd_ml_inspect_json() {
+    local ref="$1" dir cfg cd created kb
+    dir="$(dsnd_ml_imgdir "$ref")"
+    read -r _md cd <<<"$(_dsnd_oci_digests "$dir")" || true
+    cfg="$(_dsnd_oci_config "$dir")" || cfg='{}'
+    created="$(_dsnd_epoch "$(_dsnd_json_field "$(cat "$dir/blobs/sha256/${cd#sha256:}" 2>/dev/null)" created)")"
+    kb="$(du -sk "$dir" 2>/dev/null | cut -f1)" || kb=0
+    printf '{"Id":"sha256:%s","RepoTags":%s,"RepoDigests":[],"Created":"%s","Container":"","ContainerConfig":%s,"DockerVersion":"","Author":"","Config":%s,"Architecture":"%s","Os":"%s","Size":%s,"GraphDriver":{"Data":{},"Name":"dsnd-mountless"},"RootFS":{"Type":"layers","Layers":[]},"Metadata":{"LastTagTime":"0001-01-01T00:00:00Z"}}\n' \
+        "${cd#sha256:}" "$(_dsnd_ml_repotags_json "$ref")" "$(_dsnd_iso "$created")" "$cfg" "$cfg" \
+        "$(_dsnd_json_field "$cfg" architecture)" "$(_dsnd_json_field "$cfg" os)" "${kb}000"
+}
+
+dsnd_cmd_images() { # docker images [REPO[:TAG]] [-a] [-q] [--digests] [--no-trunc] [-f reference=] [--format T]
+    local quiet=0 digests=0 fmt='' ref_filter='' repo='' row created ref cid kb
+    local -a rows=() js=() hdr=(REPOSITORY TAG)
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a | --all | -s | --size | --no-trunc) ;;
+            -q | --quiet) quiet=1 ;;
+            --digests) digests=1 ;;
+            -f | --filter) [[ "$2" == reference=* ]] && ref_filter="${2#reference=}"; shift ;;
+            --filter=*) [[ "${1#*=}" == reference=* ]] && ref_filter="${1#*=reference=}" ;;
+            --format) fmt="$2"; shift ;;
+            --format=*) fmt="${1#*=}" ;;
+            --) shift; break ;;
+            -*) die "unknown flag: $1" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    [[ $# -le 1 ]] || die "docker images requires at most 1 argument"
+    repo="${1:-}"
+    local refs_dir f dir d cfg
+    refs_dir="$(_dsnd_ml_root)/refs"
+    for f in "$refs_dir"/*; do
+        [[ -e "$f" ]] || continue
+        ref="$(head -n 1 "$f" 2>/dev/null)"
+        [[ -n "$ref" ]] || continue
+        [[ -z "$repo" || "$ref" == "$repo" || "${ref%:*}" == "$repo" ]] || continue
+        [[ -z "$ref_filter" || "$ref" == "$ref_filter" || "$ref" == $ref_filter:* ]] || continue
+        dir="$(dsnd_ml_imgdir "$ref")"
+        d=()
+        read -r -a d <<<"$(_dsnd_oci_digests "$dir")" || true
+        cfg="$(_dsnd_oci_config "$dir")" || cfg=''
+        created="$(date -u -d "$(_dsnd_json_field "$(cat "$(dsnd_ml_imgdir "$ref")/blobs/sha256/${d[1]#sha256:}" 2>/dev/null)" created)" +%s 2>/dev/null)" || created=0
+        kb="$(du -sk "$dir" 2>/dev/null | cut -f1)" || kb=0
+        rows+=("$created	$ref	${d[1]:-}	$kb")
+    done
+    (( ${#rows[@]} )) || rows=()
+    if (( ${#rows[@]} )); then
+        mapfile -t rows < <(printf '%s\n' "${rows[@]}" | sort -rn)
+        if [[ -n "$fmt" ]]; then
+            for row in "${rows[@]}"; do
+                IFS=$'\t' read -r created ref cid kb <<<"$row"
+                js+=("$(printf '{"Repository":%s,"Tag":%s,"ID":%s,"CreatedAt":%s,"CreatedSince":%s,"Size":%s}' \
+                    "$(_dsnd_json_str "${ref%:*}")" "$(_dsnd_json_str "${ref##*:}")" "$(_dsnd_json_str "${cid:7:12}")" \
+                    "$(_dsnd_json_str "$(_dsnd_iso "$created")")" "$(_dsnd_json_str "$(_dsnd_ago "$created")")" \
+                    "$(_dsnd_json_str "$(_dsnd_human_kb "$kb")")")")
+            done
+            _dsnd_fmt_output "IMAGE ID" "[$(IFS=,; echo "${js[*]}")]" "$fmt" && return 0
+        fi
+        if (( quiet )); then
+            for row in "${rows[@]}"; do
+                IFS=$'\t' read -r _ _ cid _ <<<"$row"
+                printf '%s\n' "${cid:7:12}"
+            done
+            return 0
+        fi
+    fi
+    (( digests )) && hdr+=(DIGEST)
+    hdr+=(IMAGE ID CREATED SIZE)
+    for row in "${rows[@]}"; do
+        IFS=$'\t' read -r created ref cid kb <<<"$row"
+        printf '%s\t%s' "${ref%:*}" "${ref##*:}"
+        (( digests )) && printf '\t<none>'
+        printf '\t%s\t%s\t%s\n' "${cid:7:12}" "$(_dsnd_ago "$created")" "$(_dsnd_human_kb "$kb")"
+    done | _dsnd_print_table "${hdr[@]}"
+}
+
+dsnd_cmd_history() { # docker history <image> — 映像層歷史(來自 OCI config 的 history)
+    local ref cfg
+    [[ $# -eq 1 ]] || die "docker history requires exactly 1 argument"
+    command -v jq >/dev/null 2>&1 || die "docker history 需要 jq(請安裝 jq 後重試)"
+    ref="$(dsnd_ml_find "$1")" || die "Error: No such image: $1"
+    cfg="$(_dsnd_oci_config "$(dsnd_ml_imgdir "$ref")")" || cfg='{}'
+    printf 'IMAGE               CREATED         CREATED BY                                      SIZE      COMMENT\n'
+    _dsnd_json_field "$cfg" history | jq -r --arg img "$ref" '
+        to_entries[] | [ (if .key == 0 then $img else "<missing>" end),
+            ((.value.Created // "") + "\t" + (.value.CreatedBy // "") + "\t"
+                + ((.value.Size // 0 | floor) | tostring) + "\t" + (.value.Comment // "")) ] | @tsv' 2>/dev/null \
+        | while IFS=$'\t' read -r img created by size comment; do
+            printf '%-19s %-15s %-47s %-9s %s\n' "$img" "$(_dsnd_ago "$(_dsnd_epoch "$created")")" "$by" \
+                "$(_dsnd_human_kb $((size / 1024)))" "$comment"
+        done
+}
+
+dsnd_cmd_image_prune() { # docker image prune [-a] [-f] — 無 dangling 概念:-a 刪未被任何容器引用的映像
+    local all=0 force=0 n ref f before after
+    local -a del=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a | --all) all=1 ;;
+            -f | --force) force=1 ;;
+            --filter) shift ;;
+            --filter=*) ;;
+            --) shift; break ;;
+            -*) die "unknown flag: $1" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    if (( ! force )); then
+        printf 'WARNING! This will remove all %s images. Are you sure you want to continue? [y/N] ' \
+            "$([[ $all == 1 ]] && echo unused || echo dangling)"
+        IFS= read -r n || n=''
+        [[ "$n" == [yY] ]] || {
+            echo "cancelled"
+            return 1
+        }
+    fi
+    (( all )) || {
+        printf 'Total reclaimed space: 0B\n'
+        return 0
+    }
+    for f in "$(_dsnd_ml_root)"/refs/*; do
+        [[ -e "$f" ]] || continue
+        ref="$(head -n 1 "$f")"
+        [[ -z "$(_dsnd_ml_users "$ref")" ]] || continue
+        del+=("$ref")
+    done
+    before="$(du -sk "$(_dsnd_ml_root)/images" 2>/dev/null | cut -f1)" || before=0
+    for ref in "${del[@]}"; do
+        dsnd_cmd_rmi "$ref"
+    done
+    after="$(du -sk "$(_dsnd_ml_root)/images" 2>/dev/null | cut -f1)" || after=0
+    printf 'Total reclaimed space: %s\n' "$(_dsnd_human_kb $((before - after)))"
+}
+
+# shellcheck disable=SC2178,SC2128  # 呼叫端同名區域陣列造成的誤判
+dsnd_cmd_save() { # docker save [-o FILE] <image> — 匯出為 docker-archive(一次一個映像)
+    local out='' ref tmp
+    local skopeobin="${DSND_SKOPEO_BIN:-skopeo}"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -o | --output) out="$2"; shift ;;
+            --output=*) out="${1#*=}" ;;
+            --) shift; break ;;
+            -*) die "unknown flag: $1" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    [[ $# -eq 1 ]] || die "docker save:無掛載模式一次僅支援一個映像"
+    ref="$(dsnd_ml_find "$1")" || die "Error: No such image: $1"
+    if [[ -n "$out" ]]; then
+        "$skopeobin" copy "oci:$(dsnd_ml_imgdir "$ref"):img" "docker-archive:$out:$ref"
+        return $?
+    fi
+    tmp="$(mktemp)" || die "docker save:無法建立暫存檔"
+    if "$skopeobin" copy "oci:$(dsnd_ml_imgdir "$ref"):img" "docker-archive:$tmp:$ref"; then
+        cat "$tmp"
+        rm -f "$tmp"
+    else
+        rm -f "$tmp"
+        die "docker save 失敗:$ref"
+    fi
+}
+
+dsnd_cmd_load() { # docker load [-i FILE] — 匯入 docker-archive 到無掛載映像庫
+    local in='' tmp='' ref dir
+    local skopeobin="${DSND_SKOPEO_BIN:-skopeo}"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -i | --input) in="$2"; shift ;;
+            --input=*) in="${1#*=}" ;;
+            -q | --quiet) ;;
+            --) shift; break ;;
+            -*) die "unknown flag: $1" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    if [[ -z "$in" ]]; then
+        tmp="$(mktemp)" || die "docker load:無法建立暫存檔"
+        cat >"$tmp"
+        in="$tmp"
+    fi
+    ref="$(_dsnd_json_arr_to_args <<<"$(_dsnd_json_field "$(tar -xOf "$in" manifest.json 2>/dev/null | head -c 65536)" RepoTags)" | head -n 1)"
+    ref="$(_dsnd_ref_norm "${ref:-}")"
+    [[ -n "$ref" ]] || {
+        [[ -z "$tmp" ]] || rm -f "$tmp"
+        die "docker load:封存檔內沒有映像標籤(RepoTags)"
+    }
+    dir="$(dsnd_ml_imgdir "$ref")"
+    rm -rf "$dir.tmp"
+    if ! "$skopeobin" copy "docker-archive:$in" "oci:$dir.tmp:img"; then
+        [[ -z "$tmp" ]] || rm -f "$tmp"
+        rm -rf "$dir.tmp"
+        die "docker load 失敗(封存檔格式不支援)"
+    fi
+    [[ -z "$tmp" ]] || rm -f "$tmp"
+    rm -rf "$dir"
+    mv "$dir.tmp" "$dir"
+    mkdir -p "$(_dsnd_ml_root)/refs"
+    printf '%s\n' "$ref" >"$(_dsnd_ml_root)/refs/$(_dsnd_img_safe "$ref")"
+    printf 'Loaded image: %s\n' "$ref"
+}
+
+dsnd_docker_image() { # docker image <sub> …
+    local sub="${1:-ls}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        ls | list) dsnd_cmd_images "$@" ;;
+        pull) dsnd_cmd_pull "$@" ;;
+        rm | remove) dsnd_cmd_rmi "$@" ;;
+        tag) dsnd_cmd_tag "$@" ;;
+        inspect) dsnd_cmd_inspect --type image "$@" ;;
+        history) dsnd_cmd_history "$@" ;;
+        prune) dsnd_cmd_image_prune "$@" ;;
+        push) die "docker push:無掛載模式不支援(可用 docker save 匯出後在他處載入)" ;;
+        *) _dsnd_exec_real image "$sub" "$@" ;;
+    esac
+}
+
+dsnd_ml_images() { dsnd_cmd_images "$@"; }
+dsnd_ml_rmi() { dsnd_cmd_rmi "$@"; }
 # 自 <text>(已去掉最外層的 [ 或 {)掃描到配對的關閉符(同類括號計深度、略過字串內者),輸出中間內容。
 _dsnd_json_until_close() { # <text> <close> <open>
     local rest="$1" depth=1 out="" ch quoted=0
@@ -1333,13 +2968,18 @@ _dsnd_oci_config() { # <imgdir>
 
 # 載入映像 config 到呼叫端的陣列/變數(nameref):ENTRYPOINT / CMD / ENV / WORKDIR。
 # 無掛載映像庫有該映像 → 直接讀 OCI layout 的 config blob;否則 docker image inspect .Config。
-_dsnd_load_image_config() { # <image> <ep_arr> <cmd_arr> <env_arr> <wd_var>
+_dsnd_load_image_config() { # <image> <ep_arr> <cmd_arr> <env_arr> <wd_var> [<user_var>]
     local image="$1" cfg field
     local -n _ep="$2" _cmd="$3" _env="$4" _wd="$5"
+    local _user_ref="${6:-}"
     if _dsnd_ml_has "$image"; then
         cfg="$(_dsnd_oci_config "$(dsnd_ml_imgdir "$image")" || true)"
     else
-        cfg="$("${DSND_DOCKER_BIN:-docker}" image inspect --format '{{json .Config}}' "$image" 2>/dev/null || true)"
+        local _db="${DSND_DOCKER_BIN:-docker}"
+        if [[ "${DSND_MOUNTLESS_ACTIVE:-0}" == "1" ]]; then
+            _db="$(_dsnd_real_cli 2>/dev/null || echo "${DSND_DOCKER_BIN:-docker}")"
+        fi
+        cfg="$("$_db" image inspect --format '{{json .Config}}' "$image" 2>/dev/null || true)"
     fi
     local -a _arr=()
     field="$(_dsnd_json_field "$cfg" Entrypoint)"
@@ -1353,6 +2993,11 @@ _dsnd_load_image_config() { # <image> <ep_arr> <cmd_arr> <env_arr> <wd_var>
     _env=("${_arr[@]}")
     _wd="$(_dsnd_json_field "$cfg" WorkingDir)"
     [[ "$_wd" != "null" ]] || _wd=""
+    if [[ -n "$_user_ref" ]]; then
+        local -n _user="$_user_ref"
+        _user="$(_dsnd_json_field "$cfg" User)"
+        [[ "$_user" != "null" ]] || _user=""
+    fi
     return 0
 }
 
@@ -1370,15 +3015,15 @@ _dsnd_materialize() { # <image> <dir>
         echo "$dir/rootfs"
         return 0
     fi
-    mkdir -p "$dir"
+    mkdir -p "$dir/rootfs"
     cid="$(docker create "$image" 2>/dev/null)" || { rm -rf "$dir"; return 1; }
-    if ! docker export "$cid" | tar -x -C "$dir"; then
+    if ! docker export "$cid" | tar -x -C "$dir/rootfs"; then
         docker rm "$cid" >/dev/null 2>&1 || true
         rm -rf "$dir"
         return 1
     fi
     docker rm "$cid" >/dev/null 2>&1 || true
-    echo "$dir"
+    echo "$dir/rootfs"
 }
 
 # 路徑已存在(含懸空符號連結)即不補:-e 對懸空符號連結為假(如 Alpine 的 /etc/mtab -> /proc/mounts,
@@ -1387,22 +3032,645 @@ _dsnd_present() { [[ -e "$1" || -L "$1" ]]; }
 
 # 補 chroot 執行期檔案(docker create 會注入、映像層裡不一定有):resolv.conf(複製宿主保 DNS)、
 # hosts / hostname / mtab / dev(pts、shm、基本設備節);已存在者不覆蓋(resolv.conf 除外:docker 一律覆蓋)。
-_dsnd_inject_runtime_files() { # <rootfs>
-    local r="$1" src="${DSND_RESOLV_CONF:-/etc/resolv.conf}" dev
+
+# <rootfs> — chroot 執行器的執行期檔案:網路同宿主(沿用宿主 DNS),套用 --dns / --add-host / --hostname
+_dsnd_inject_runtime_files() {
+    local r="$1" src="${DSND_RESOLV_CONF:-/etc/resolv.conf}" dns h spec
     mkdir -p "$r/etc" "$r/dev/pts" "$r/dev/shm"
-    if [[ -f "$src" ]]; then
+    if [[ ${RUN_DNS[*]+x} ]]; then
+        : >"$r/etc/resolv.conf"
+        for dns in "${RUN_DNS[@]}"; do
+            printf 'nameserver %s\n' "$dns" >>"$r/etc/resolv.conf"
+        done
+    elif [[ -f "$src" ]]; then
         rm -f "$r/etc/resolv.conf"
         cp "$src" "$r/etc/resolv.conf"
     fi
-    _dsnd_present "$r/etc/hosts" || printf '127.0.0.1\tlocalhost\n::1\tlocalhost\n' > "$r/etc/hosts"
-    _dsnd_present "$r/etc/hostname" || { hostname > "$r/etc/hostname" 2>/dev/null || echo localhost > "$r/etc/hostname"; }
+    _dsnd_present "$r/etc/hosts" || printf '127.0.0.1\tlocalhost\n::1\tlocalhost\n' >"$r/etc/hosts"
+    for h in "${RUN_ADDHOST[@]}"; do
+        printf '%s %s\n' "${h#*:}" "${h%:*}" >>"$r/etc/hosts"
+    done
+    if [[ -n "${RUN_HOSTNAME:-}" ]]; then
+        rm -f "$r/etc/hostname"
+        printf '%s\n' "$RUN_HOSTNAME" >"$r/etc/hostname"
+    elif ! _dsnd_present "$r/etc/hostname"; then
+        { hostname || echo localhost; } >"$r/etc/hostname"
+    fi
     _dsnd_present "$r/etc/mtab" || ln -s /proc/mounts "$r/etc/mtab"
-    for dev in "null c 1 3" "zero c 1 5" "random c 1 8" "urandom c 1 9" "tty c 5 0"; do
-        # 無 CAP_MKNOD 時靜默跳過
-        # shellcheck disable=SC2086
-        _dsnd_present "$r/dev/${dev%% *}" || mknod -m 666 "$r/dev/${dev%% *}" ${dev#* } 2>/dev/null || true
+    for spec in 'null c 1 3' 'zero c 1 5' 'random c 1 8' 'urandom c 1 9' 'tty c 5 0'; do
+        read -r -a p <<< "$spec"
+        _dsnd_present "$r/dev/${p[0]}" || mknod -m 666 "$r/dev/${p[0]}" "${p[1]}" "${p[2]}" "${p[3]}" 2>/dev/null || true
     done
     return 0
+}
+
+# <volume name> — 引用此卷的容器名(每行一個;M_BINDS 來源等於卷目錄)
+_dsnd_vol_users() {
+    local n i
+    for n in $(_dsnd_cr_names); do
+        _dsnd_cr_load "$n" || continue
+        for ((i = 0; i < ${#M_BINDS[@]}; i += 2)); do
+            [[ "${M_BINDS[$i]}" == "$(_dsnd_volroot)/$1" ]] && {
+                printf '%s\n' "$n"
+                break
+            }
+        done
+    done
+    return 0
+}
+
+# <name> — 仿 docker volume inspect 的 JSON(單一物件)
+# shellcheck disable=SC2178,SC2128  # 呼叫端同名區域陣列造成的誤判
+dsnd_vol_json() {
+    local n="$1" d created labels='{}'
+    d="$(_dsnd_volroot)/$1"
+    created="$(_dsnd_iso "$(stat -c %Y "$d" 2>/dev/null || echo 0)")"
+    [[ -f "$(_dsnd_volroot)/.meta/$n" ]] && labels="$(cat "$(_dsnd_volroot)/.meta/$n")"
+    printf '{"CreatedAt":"%s","Driver":"local","Labels":%s,"Mountpoint":"%s","Name":%s,"Options":{},"Scope":"local"}\n' \
+        "$created" "${labels:-{\}}" "$d" "$(_dsnd_json_str "$n")"
+}
+
+dsnd_docker_volume() { # docker volume <sub> …
+    local sub="${1:-ls}"
+    if [[ $# -gt 0 ]]; then shift; fi
+    local root name quiet=0 fmt='' nf='' d ans force=0
+    root="$(_dsnd_volroot)"
+    local -a labels=() names=() js=() out=()
+    case "$sub" in
+        create)
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    -d | --driver | -o | --opt) shift ;;
+                    --driver=* | --opt=*) ;;
+                    --label=*) labels+=("${1#*=}") ;;
+                    --label | -l) labels+=("$2"); shift ;;
+                    --) shift; break ;;
+                    -*) die "unknown flag: $1" ;;
+                    *) break ;;
+                esac
+                shift
+            done
+            [[ $# -eq 1 ]] || die "docker volume create requires exactly 1 argument"
+            name="$1"
+            [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "create $name: \"$name\" includes invalid characters for a local volume name, only \"[a-zA-Z0-9][a-zA-Z0-9_.-]\" are allowed"
+            mkdir -p "$root/$name" "$root/.meta"
+            if (( ${#labels[@]} )); then
+                local lb='' kv
+                for kv in "${labels[@]}"; do
+                    lb+="${lb:+,}$(printf '%s:%s' "$(_dsnd_json_str "${kv%%=*}")" "$(_dsnd_json_str "${kv#*=}")")"
+                done
+                printf '{%s}' "$lb" >"$root/.meta/$name"
+            fi
+            printf '%s\n' "$name"
+            ;;
+        ls | list)
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    -q | --quiet) quiet=1 ;;
+                    --filter) [[ "$2" == name=* ]] && nf="${2#name=}"; shift ;;
+                    --filter=*) [[ "${1#*=}" == name=* ]] && nf="${1#*=name=}" ;;
+                    --format) fmt="$2"; shift ;;
+                    --format=*) fmt="${1#*=}" ;;
+                    --) shift; break ;;
+                    -*) die "unknown flag: $1" ;;
+                    *) break ;;
+                esac
+                shift
+            done
+            for d in "$root"/*/; do
+                [[ -d "$d" ]] || continue
+                name="${d%/}"
+                name="${name##*/}"
+                [[ "$name" == .* || (-n "$nf" && "$name" != *"$nf"*) ]] && continue
+                names+=("$name")
+            done
+            (( ${#names[@]} )) || {
+                (( quiet )) || printf 'DRIVER    VOLUME NAME\n'
+                return 0
+            }
+            if [[ -n "$fmt" ]]; then
+                for name in "${names[@]}"; do
+                    js+=("$(printf '{"Name":%s,"Driver":"local"}' "$(_dsnd_json_str "$name")")")
+                done
+                _dsnd_fmt_output "VOLUME NAME" "[$(IFS=,; echo "${js[*]}")]" "$fmt" && return 0
+            fi
+            if (( quiet )); then
+                printf '%s\n' "${names[@]}"
+                return 0
+            fi
+            printf '%s\n' "${names[@]}" | while read -r name; do printf 'local\t%s\n' "$name"; done \
+                | _dsnd_print_table DRIVER "VOLUME NAME"
+            ;;
+        inspect)
+            [[ $# -ge 1 ]] || die "docker volume inspect requires at least 1 argument"
+            for name in "$@"; do
+                [[ -d "$root/$name" ]] || die "Error: No such volume: $name"
+                out+=("$(dsnd_vol_json "$name")")
+            done
+            printf '[%s]\n' "$(IFS=,; echo "${out[*]}")"
+            ;;
+        rm | remove)
+            [[ "${1:-}" == -f || "${1:-}" == --force ]] && {
+                force=1
+                shift
+            }
+            [[ $# -ge 1 ]] || die "docker volume rm requires at least 1 argument"
+            for name in "$@"; do
+                [[ -d "$root/$name" ]] || die "Error: No such volume: $name"
+                (( force )) || [[ -z "$(_dsnd_vol_users "$name")" ]] \
+                    || die "Error: remove $name: volume is in use - [$(_dsnd_vol_users "$name" | head -n 1)]"
+                rm -rf -- "${root:?}/${name:?}" "${root:?}/.meta/${name:?}"
+                printf '%s\n' "$name"
+            done
+            ;;
+        prune)
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    -f | --force) force=1 ;;
+                    --filter) shift ;;
+                    --filter=*) ;;
+                    --) shift; break ;;
+                    -*) die "unknown flag: $1" ;;
+                    *) break ;;
+                esac
+                shift
+            done
+            if (( ! force )); then
+                printf 'WARNING! This will remove all local volumes not used by at least one container. Are you sure you want to continue? [y/N] '
+                IFS= read -r ans || ans=''
+                [[ "$ans" == [yY] ]] || {
+                    echo "cancelled"
+                    return 1
+                }
+            fi
+            for d in "$root"/*/; do
+                [[ -d "$d" ]] || continue
+                name="${d%/}"
+                name="${name##*/}"
+                [[ "$name" == .* ]] && continue
+                [[ -z "$(_dsnd_vol_users "$name")" ]] || continue
+                printf '%s\n' "$name"
+                rm -rf -- "${root:?}/${name:?}" "${root:?}/.meta/${name:?}"
+            done
+            ;;
+        *) _dsnd_exec_real volume "$sub" "$@" ;;
+    esac
+}
+
+dsnd_cmd_system_df() { # docker system df
+    local img_root vol_root
+    img_root="$(_dsnd_ml_root)"
+    vol_root="$(_dsnd_volroot)"
+    local img_total=0 img_active=0 reclaim_kb=0 img_kb=0 k f ref n
+    local c_total=0 c_active=0 vol_total=0 vol_active=0 vol_kb=0 d
+    img_kb="$(du -sk "$img_root/images" 2>/dev/null | cut -f1)" || img_kb=0
+    for f in "$img_root"/refs/*; do
+        [[ -e "$f" ]] || continue
+        ref="$(head -n 1 "$f")"
+        img_total=$((img_total + 1))
+        if [[ -n "$(_dsnd_ml_users "$ref")" ]]; then
+            img_active=$((img_active + 1))
+        else
+            k="$(du -sk "$img_root/images/$(basename "$f")" 2>/dev/null | cut -f1)" || k=0
+            reclaim_kb=$((reclaim_kb + ${k:-0}))
+        fi
+    done
+    for n in $(_dsnd_cr_names); do
+        c_total=$((c_total + 1))
+        [[ "$(_dsnd_cr_status "$n")" == running ]] && c_active=$((c_active + 1))
+    done
+    vol_kb="$(du -sk "$vol_root" 2>/dev/null | cut -f1)" || vol_kb=0
+    for d in "$vol_root"/*/; do
+        [[ -d "$d" ]] || continue
+        n="${d%/}"
+        n="${n##*/}"
+        [[ "$n" == .* ]] && continue
+        vol_total=$((vol_total + 1))
+        [[ -z "$(_dsnd_vol_users "$n")" ]] || vol_active=$((vol_active + 1))
+    done
+    printf 'TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE\n'
+    printf 'Images          %-9s %-9s %-9s %s\n' "$img_total" "$img_active" "$(_dsnd_human_kb "$img_kb")" \
+        "$(_dsnd_human_kb "$reclaim_kb")$(
+            (( img_kb > 0 )) && printf ' (%d%%)' $((reclaim_kb * 100 / img_kb))
+        )"
+    printf 'Containers      %-9s %-9s %-9s %s\n' "$c_total" "$c_active" 0B 0B
+    printf 'Local Volumes   %-9s %-9s %-9s %s\n' "$vol_total" "$vol_active" "$(_dsnd_human_kb "$vol_kb")" 0B
+    printf 'Build Cache     %-9s %-9s %-9s %s\n' 0 0 0B 0B
+}
+
+dsnd_cmd_system_prune() { # docker system prune [-a] [-f] [--volumes]
+    local all=0 force=0 vols=0 ans
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a | --all) all=1 ;;
+            -f | --force) force=1 ;;
+            --volumes) vols=1 ;;
+            --filter) shift ;;
+            --filter=*) ;;
+            --) shift; break ;;
+            -*) die "unknown flag: $1" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    if (( ! force )); then
+        local vline=''
+        if (( vols )); then vline='\n  - all volumes not used by at least one container'; fi
+        printf 'WARNING! This will remove:\n  - all stopped containers\n  - all unused images%s\nAre you sure you want to continue? [y/N] ' "$vline"
+        IFS= read -r ans || ans=''
+        [[ "$ans" == [yY] ]] || {
+            echo "cancelled"
+            return 1
+        }
+    fi
+    dsnd_cmd_prune -f
+    (( all )) && dsnd_cmd_image_prune -a -f
+    (( vols )) && dsnd_docker_volume prune -f
+    return 0
+}
+
+dsnd_docker_system() { # docker system <sub> …
+    local sub="${1:-info}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        df) dsnd_cmd_system_df ;;
+        prune) dsnd_cmd_system_prune "$@" ;;
+        *) _dsnd_exec_real system "$sub" "$@" ;;
+    esac
+}
+
+# ── compose 子集(設定正規化交真實 compose 插件;需 jq)───────────────────────
+
+# compose 設定 → 行協定:每行「KEY<TAB>值…」,SVC 行開始一個服務;同服務的 KEY 可重複。
+# shellcheck disable=SC2016  # jq 程式內的 $ 變數
+_DSND_COMPOSE_JQ='
+. as $top
+| .services
+| to_entries[]
+| .key as $s
+| .value as $v
+| "SVC\t" + $s,
+  "NAME\t" + ($v.container_name // ($proj + "-" + $s + "-1")),
+  "IMG\t" + ($v.image // ""),
+  "PROFILE\t" + ((($v.profiles // []) | map(tostring) | join(","))),
+  (if ($v | has("build")) then "BUILD\t1" else empty end),
+  (if ($v.command | type) == "string" then "CMDSH\t" + $v.command
+   elif ($v.command | type) == "array" then $v.command[] | "CMD\t" + tostring
+   else empty end),
+  (if ($v.entrypoint | type) == "string" then ($v.entrypoint | [splits(" +")] | if length > 0 then .[] | "EP\t" + . else "EPEMPTY\t1" end)
+   elif ($v.entrypoint | type) == "array" then (if ($v.entrypoint | length) == 0 then "EPEMPTY\t1" else $v.entrypoint[] | "EP\t" + tostring end)
+   else empty end),
+  (if ($v.environment | type) == "object" then $v.environment | to_entries[] | (if .value == null then "ENV\t" + .key else "ENV\t" + .key + "=" + (.value | tostring) end)
+   elif ($v.environment | type) == "array" then $v.environment[] | "ENV\t" + tostring
+   else empty end),
+  (if ($v.labels | type) == "object" then $v.labels | to_entries[] | "LABEL\t" + .key + "=" + (.value | tostring)
+   elif ($v.labels | type) == "array" then $v.labels[] | "LABEL\t" + tostring
+   else empty end),
+  (($v.volumes // [])[] | if type == "object" then "VOL\t" + (.type // "volume") + "\t" + (if .source then (.source | tostring) else "-" end) + "\t" + (.target // "") else "VOLS\t" + . end),
+  (if ($v.depends_on | type) == "array" then $v.depends_on[] | if type == "object" then "DEP\t" + .service + "\t" + (.condition // "") else "DEP\t" + tostring + "\t" end
+   elif ($v.depends_on | type) == "object" then $v.depends_on | to_entries[] | "DEP\t" + .key + "\t" + (.value.condition // "")
+   else empty end),
+  "USER\t" + (($v.user // "") | tostring),
+  "WD\t" + (($v.working_dir // "") | tostring),
+  "RESTART\t" + (($v.restart // "") | tostring),
+  "HOSTNAME\t" + (($v.hostname // "") | tostring),
+  "NET\t" + (($v.network_mode // "") | tostring),
+  (($v.extra_hosts // [])[] | "ADDHOST\t" + tostring),
+  (($v.dns // [])[] | if type == "array" then .[] | "DNS\t" + tostring else "DNS\t" + tostring end),
+  (($v.ports // [])[] | "PORT\t" + tostring),
+  (if ($v | has("healthcheck")) then "WARN\thealthcheck" else empty end),
+  (if (($v.secrets // []) | length) > 0 then "WARN\tsecrets" else empty end),
+  (if (($v.configs // []) | length) > 0 then "WARN\tconfigs" else empty end)
+'
+
+_dsnd_svc_lines() { # <服務> <KEY> — dsnd_compose 的 svc 關聯陣列中該服務指定 KEY 的所有值
+    local line
+    while IFS= read -r line; do
+        [[ "$line" == "$2"$'\t'* ]] && printf '%s\n' "${line#"$2"$'\t'}"
+    done <<< "${svc[$1]}"
+    return 0
+}
+
+_dsnd_wanted() { # <服務> — 未指名服務 → 含全部無 profiles 的服務;否則須在指名清單內
+    local w
+    if [[ ${#wanted[@]} -eq 0 ]]; then
+        [[ -z "$(_dsnd_svc_lines "$1" PROFILE)" ]]
+        return $?
+    fi
+    for w in "${wanted[@]}"; do
+        if [[ "$w" == "$1" ]]; then return 0; fi
+    done
+    return 1
+}
+
+_dsnd_compose_sort() { # <輸出陣列名> — 選取的服務依 depends_on 排序(循環依賴時依宣告順序)
+    local -n _sorted="$1"
+    local -A pend=()
+    local a line d ok changed=1
+    for a in "${!sel[@]}"; do pend["$a"]=1; done
+    while ((${#pend[@]} > 0)) && ((changed)); do
+        changed=0
+        for a in "${order[@]}"; do
+            [[ -n "${pend[$a]:-}" ]] || continue
+            ok=1
+            while IFS= read -r line; do
+                [[ "$line" == "DEP"$'\t'* ]] || continue
+                IFS=$'\t' read -r _ d <<< "$line"
+                d="${d%%$'\t'*}"
+                [[ -n "${pend[$d]:-}" ]] && ok=0
+            done <<< "${svc[$a]}"
+            if ((ok)); then _sorted+=("$a"); unset "pend[$a]"; changed=1; fi
+        done
+    done
+    for a in "${order[@]}"; do
+        if [[ -n "${pend[$a]:-}" ]]; then _sorted+=("$a"); fi
+    done
+    return 0
+}
+
+_dsnd_compose_vol() { # <pd> <專案> <VOL/VOLS 值> — 輸出 -v 用的「src:dst」;tmpfs 或無來源的匿名卷輸出空行
+    local pd="$1" proj="$2" val="$3" ty='' src='' dst='' real=''
+    if [[ "$val" == VOL$'\t'* ]]; then
+        IFS=$'\t' read -r ty src dst <<< "${val#VOL}"
+        [[ "$ty" == volume || "$ty" == bind ]] || return 0
+        if [[ "$ty" == volume ]]; then
+            [[ -n "${volmap[$src]:-}" ]] && printf '%s:%s\n' "${volmap[$src]}" "$dst" || printf '%s:%s\n' "${proj}_$src" "$dst"
+            return 0
+        fi
+    else
+        val="${val#VOLS}"
+        val="${val#$'\t'}"
+        if [[ "$val" == *:* ]]; then
+            src="${val%%:*}"; val="${val#*:}"; dst="${val%%:*}"
+        else
+            dst="$val"
+        fi
+        if [[ -z "$src" ]]; then return 0; fi
+        if [[ "$src" != /* && "$src" != .* && "$src" != ~* && "$src" != */* ]]; then
+            [[ -n "${volmap[$src]:-}" ]] && printf '%s:%s\n' "${volmap[$src]}" "$dst" || printf '%s:%s\n' "${proj}_$src" "$dst"
+            return 0
+        fi
+    fi
+    # 綁定路徑:~ 與相對路徑(相對專案目錄)轉絕對路徑
+    [[ "$src" == ~* ]] && src="$HOME${src#\~}"
+    if [[ "$src" == /* ]]; then real="$src"; else real="$pd/${src#./}"; fi
+    if [[ -d "$real" ]]; then real="$(cd -- "$real" 2>/dev/null && pwd)"; fi
+    printf '%s:%s\n' "$real" "$dst"
+}
+
+dsnd_compose() { # <docker compose 參數…>
+    local -a orig=("$@") files=() wanted=() cargs=() pargs=() names=()
+    local sub='' pname="${COMPOSE_PROJECT_NAME:-}" pd='' envf='' real cfg fmt=''
+    local det=0 force=0 nodeps=0 downv=0 logf=0 lognp=0 logtail='all' quiet=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -p | --project-name) pname="${2:?}"; shift 2 ;;
+            --project-name=*) pname="${1#*=}"; shift ;;
+            -f | --file) files+=("${2:?}"); shift 2 ;;
+            --file=*) files+=("${1#*=}"); shift ;;
+            --project-directory) pd="${2:?}"; shift 2 ;;
+            --project-directory=*) pd="${1#*=}"; shift ;;
+            --env-file) envf="${2:?}"; shift 2 ;;
+            --env-file=*) envf="${1#*=}"; shift ;;
+            -*) _dsnd_exec_real compose "${orig[@]}" ;;
+            *) sub="$1"; shift; break ;;
+        esac
+    done
+    case "$sub" in
+        up | ps | logs | stop | start | restart | kill | rm | down | pull) ;;
+        *) _dsnd_exec_real compose "${orig[@]}" ;;
+    esac
+    command -v jq >/dev/null 2>&1 || die "無掛載模式的 docker compose 需要 jq(請安裝 jq 後重試)"
+    local a
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -d | --detach) det=1 ;;
+            --force-recreate) force=1 ;;
+            --no-deps) nodeps=1 ;;
+            -v | --volumes) downv=1 ;;
+            -f | --follow) logf=1 ;;
+            --no-log-prefix) lognp=1 ;;
+            --tail) logtail="${2:?}"; shift ;;
+            --tail=*) logtail="${1#*=}" ;;
+            -q | --quiet) quiet=1 ;;
+            --format) fmt="$2"; shift ;;
+            --format=*) fmt="${1#*=}" ;;
+            --pull | --timeout | -t) shift ;;
+            --pull=* | --wait | --wait-timeout=* | --timeout=* | -a | --all | --no-color | --no-build | --quiet-pull | --remove-orphans | --menu) ;;
+            --abort-on-container-exit | --exit-code-from | --scale | --scale=*) die "無掛載模式不支援 docker compose $1" ;;
+            -*) warn "忽略不支援的 docker compose 選項:$1" ;;
+            *) wanted+=("$1") ;;
+        esac
+        shift
+    done
+    [[ "$logtail" != all ]] || logtail='+1'
+    if [[ -z "$pd" ]]; then
+        if [[ ${#files[@]} -gt 0 ]]; then
+            pd="$(cd -- "$(dirname -- "${files[0]}")" 2>/dev/null && pwd || echo "$PWD")"
+        else
+            pd="$PWD"
+        fi
+    fi
+    if [[ ${#files[@]} -eq 0 ]]; then
+        if [[ -n "${COMPOSE_FILE:-}" ]]; then
+            IFS=':' read -r -a files <<< "$COMPOSE_FILE"
+        else
+            for a in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+                if [[ -f "$pd/$a" ]]; then files=("$pd/$a"); break; fi
+            done
+        fi
+    fi
+    [[ ${#files[@]} -gt 0 ]] || die "找不到 compose 檔(請以 -f 指定)"
+    if [[ -z "$pname" ]]; then
+        pname="$(basename -- "$pd" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
+        [[ -n "$pname" ]] || pname='default'
+    fi
+    real="$(_dsnd_real_cli)" || die "找不到真實 docker CLI(無掛載模式的 compose 需要它正規化設定)"
+    cargs=("$real" compose -p "$pname")
+    for a in "${files[@]}"; do cargs+=(-f "$a"); done
+    cargs+=(--project-directory "$pd")
+    [[ -z "$envf" ]] || cargs+=(--env-file "$envf")
+    cfg="$("${cargs[@]}" config --format json 2>/dev/null)" || die "docker compose config 失敗(請檢查 compose 檔與 .env)"
+    # 服務定義(svc)與頂層具名卷(volmap)
+    local -A svc=() volmap=() sel=()
+    local -a order=() sorted=()
+    local key rest line cur='' k v n img st d pre='' portwarn=0
+    while IFS=$'\t' read -r key rest; do
+        [[ -n "$key" ]] || continue
+        if [[ "$key" == SVC ]]; then cur="$rest"; order+=("$cur"); svc["$cur"]=''; continue; fi
+        svc["$cur"]+="$key"$'\t'"$rest"$'\n'
+    done < <(printf '%s\n' "$cfg" | jq -r --arg proj "$pname" "$_DSND_COMPOSE_JQ")
+    while IFS=$'\t' read -r k v; do
+        [[ -n "$k" ]] && volmap["$k"]="$v"
+    done < <(printf '%s\n' "$cfg" | jq -r --arg proj "$pname" '(.volumes // {}) | to_entries[] | "\(.key)\t\(.value.name // ($proj + "_" + .key))"')
+    [[ ${#order[@]} -gt 0 ]] || die "compose 檔內沒有服務"
+    for a in "${wanted[@]}"; do
+        [[ -n "${svc[$a]:-}" ]] || die "no such service: $a"
+    done
+    case "$sub" in
+        pull)
+            for a in "${order[@]}"; do
+                if _dsnd_wanted "$a"; then
+                    img="$(_dsnd_svc_lines "$a" IMG)"
+                    [[ -n "$img" ]] || continue
+                    dsnd_cmd_pull ${quiet+-q} "$img" || return 1
+                fi
+            done
+            ;;
+        ps)
+            pargs=(-a --filter "label=com.docker.compose.project=$pname")
+            [[ -z "$fmt" ]] || pargs+=(--format "$fmt")
+            dsnd_cmd_ps "${pargs[@]}"
+            ;;
+        logs)
+            for a in "${order[@]}"; do
+                _dsnd_wanted "$a" || continue
+                n="$(_dsnd_svc_lines "$a" NAME)"
+                _dsnd_cr_load "$n" || continue
+                [[ -f "$M_LOG" ]] || continue
+                if ((lognp)); then pre=''; else pre="$n  | "; fi
+                if ((logf)); then
+                    tail -n "$logtail" -F -- "$M_LOG" 2>/dev/null | while IFS= read -r line; do printf '%s%s\n' "$pre" "$line"; done
+                else
+                    tail -n "$logtail" -- "$M_LOG" 2>/dev/null | while IFS= read -r line; do printf '%s%s\n' "$pre" "$line"; done
+                fi
+            done
+            ;;
+        stop | start | restart | kill | rm | down)
+            if [[ "$sub" == down ]]; then
+                mapfile -t names < <(_dsnd_ps_names 1 "label=com.docker.compose.project=$pname")
+            else
+                for a in "${order[@]}"; do
+                    if _dsnd_wanted "$a"; then
+                        n="$(_dsnd_svc_lines "$a" NAME)"
+                        _dsnd_cr_load "$n" && names+=("$n")
+                    fi
+                done
+            fi
+            if [[ ${#names[@]} -gt 0 ]]; then
+                if [[ "$sub" == rm ]]; then dsnd_cmd_stop "${names[@]}" >/dev/null 2>&1; dsnd_cmd_rm "${names[@]}"
+                else "dsnd_cmd_$sub" "${names[@]}"; fi
+            fi
+            if [[ "$sub" == down && $downv -eq 1 ]]; then
+                local _vr
+                _vr="$(_dsnd_volroot)"
+                for a in "${!volmap[@]}"; do rm -rf -- "${_vr:?}/$a" "${_vr:?}/.meta/$a"; done
+            fi
+            ;;
+        up)
+            ((det)) || die "無掛載模式僅支援 docker compose up -d(前台請改用 docker compose run 或 docker run)"
+            for a in "${order[@]}"; do
+                if _dsnd_wanted "$a"; then sel["$a"]=1; fi
+            done
+            if [[ ${#wanted[@]} -gt 0 && $nodeps -eq 0 ]]; then
+                # 一併啟動被指名服務的依賴(循環至不再增加)
+                local changed=1
+                while ((changed)); do
+                    changed=0
+                    for a in "${!sel[@]}"; do
+                        while IFS=$'\t' read -r key rest; do
+                            [[ "$key" == DEP ]] || continue
+                            d="${rest%%$'\t'*}"
+                            if [[ -z "${sel[$d]:-}" ]]; then sel["$d"]=1; changed=1; fi
+                        done <<< "${svc[$a]}"
+                    done
+                done
+            fi
+            _dsnd_compose_sort sorted
+            local -a rargs=() cmd=() ep=() vols=() eargs=()
+            local entry='' vol
+            for a in "${sorted[@]}"; do
+                n="$(_dsnd_svc_lines "$a" NAME)"
+                img="$(_dsnd_svc_lines "$a" IMG)"
+                if [[ -z "$img" ]]; then die "compose 服務 $a 未指定 image(無掛載模式不支援 build;請改用現成映像)"; fi
+                if _dsnd_cr_load "$n"; then
+                    st="$(_dsnd_cr_status "$n")"
+                    if [[ "$st" == running ]]; then
+                        if ((force)); then dsnd_cmd_rm -f "$n" >/dev/null; else continue; fi
+                    elif ((force)); then
+                        dsnd_cmd_rm "$n" >/dev/null
+                    else
+                        dsnd_cmd_start "$n" >/dev/null
+                        printf ' Container %s  Started\n' "$n"
+                        continue
+                    fi
+                fi
+                rargs=(-d --name "$n" --label "com.docker.compose.project=$pname" --label "com.docker.compose.service=$a")
+                cmd=() ep=() vols=()
+                while IFS=$'\t' read -r key rest; do
+                    case "$key" in
+                        CMD) cmd+=("$rest") ;;
+                        CMDSH) cmd=(sh -c "$rest") ;;
+                        EP) ep+=("$rest") ;;
+                        EPEMPTY) rargs+=(--entrypoint=) ;;
+                        ENV) [[ "$rest" == -* ]] || [[ "$rest" != *=* ]] || rargs+=(--env "$rest") ;;
+                        LABEL) rargs+=(--label "$rest") ;;
+                        VOL | VOLS)
+                            vol="$(_dsnd_compose_vol "$pd" "$pname" "$key"$'\t'"$rest")"
+                            [[ -z "$vol" ]] || vols+=(-v "$vol")
+                            ;;
+                        USER) [[ -z "$rest" ]] || rargs+=(-u "$rest") ;;
+                        WD) [[ -z "$rest" ]] || rargs+=(-w "$rest") ;;
+                        RESTART) [[ -z "$rest" ]] || rargs+=(--restart "$rest") ;;
+                        HOSTNAME) [[ -z "$rest" ]] || rargs+=(--hostname "$rest") ;;
+                        NET) [[ -z "$rest" ]] || rargs+=(--network "$rest") ;;
+                        ADDHOST) rargs+=(--add-host "$rest") ;;
+                        DNS) rargs+=(--dns "$rest") ;;
+                        PORT) portwarn=1 ;;
+                        WARN) warn "compose 服務 $a 的 $rest 未實作(忽略)" ;;
+                    esac
+                done <<< "${svc[$a]}"
+                entry="${ep[0]:-}"
+                if [[ ${#ep[@]} -gt 1 ]]; then cmd=("${ep[@]:1}" ${cmd[@]+"${cmd[@]}"}); fi
+                eargs=()
+                [[ -z "$entry" ]] || eargs=(--entrypoint "$entry")
+                dsnd_cmd_run "${rargs[@]}" "${eargs[@]}" "${vols[@]}" "$img" ${cmd[@]+"${cmd[@]}"} || return 1
+                printf ' Container %s  Started\n' "$n"
+            done
+            if ((portwarn)); then warn "compose 的 ports 不生效(無掛載模式共用宿主網路);請以宿主端口直接連線"; fi
+            ;;
+    esac
+    return $?
+}
+
+# ── docker 子命令總分派 ────────────────────────────────────────────────────
+
+# 無掛載體系的物件自己處理,其餘交真實 docker;子命令內部不受 set -e 影響(回傳碼照常傳出)。
+dsnd_docker_dispatch() { # <sub> <args…>
+    local sub="$1"
+    shift
+    case "$sub" in
+        pull | run | create | ps | rm | start | restart | kill | exec | inspect | logs | stop | top | cp | rename | wait | stats | pause | unpause | update | export | images | rmi | tag | save | load) "dsnd_cmd_$sub" "$@" ;;
+        image) dsnd_docker_image "$@" ;;
+        volume) dsnd_docker_volume "$@" ;;
+        system) dsnd_docker_system "$@" ;;
+        compose) dsnd_compose "$@" ;;
+        port)
+            [[ $# -gt 0 ]] || die "docker port 需要容器名"
+            _dsnd_cr_resolve "${1:?}" >/dev/null
+            ;;
+        events | diff | commit | attach) die "無掛載模式不支援 docker $sub" ;;
+        *) _dsnd_exec_real "$sub" "$@" ;;
+    esac
+}
+
+dsnd_docker_container() { # <sub> <args…>
+    local sub="${1:-ls}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        ls | list) dsnd_cmd_ps "$@" ;;
+        prune) dsnd_cmd_prune "$@" ;;
+        port) dsnd_docker_dispatch port "$@" ;;
+        start | stop | restart | kill | rm | pause | unpause | update | export | wait | rename | exec | logs | top | cp | stats | inspect | attach | diff | commit) dsnd_docker_dispatch "$sub" "$@" ;;
+        *) _dsnd_exec_real container "$sub" "$@" ;;
+    esac
+}
+
+dsnd_docker() { # <sub> <args…> — 包裝轉來的 docker 指令入口
+    local sub="$1"
+    shift
+    if [[ "$sub" == container ]]; then dsnd_docker_container "$@"; return $?; fi
+    (set +e +o pipefail; dsnd_docker_dispatch "$sub" "$@")
 }
 
 # 探測 + 生成 daemon.json + 啟動,失敗自動降級重試
@@ -1643,6 +3911,17 @@ printf 'scrub proxy    : %s\n' "$_proxy_desc"
         _ml_desc="不適用(dockerd 可直接管理映像)"
     fi
     printf '無掛載模式     : %s\n' "$_ml_desc"
+    local _wrap
+    _wrap="$(env -i PATH="${DSND_VERIFY_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}" sh -c 'command -v docker' 2>/dev/null || true)"
+    if [[ -n "$_wrap" && -f "$_wrap" ]] && grep -qs 'DSND-MODE: mountless' "$_wrap"; then
+        printf 'docker 包裝    : 生效(%s;docker 指令由無掛載模式接管)\n' "$_wrap"
+    else
+        printf 'docker 包裝    : 未生效(此 shell 的 docker 直通真實 CLI;重新執行 install 可接管)\n'
+    fi
+    local _ex
+    _ex="$(unset DSND_EXECUTOR; _dsnd_executor_pick)"
+    if [[ "$_ex" == none ]]; then _ex="不可用:$(_dsnd_no_executor_msg)"; fi
+    printf '容器執行器     : %s\n' "$_ex"
     printf 'Seccomp       : %s\n' "$sec_desc"
     printf 'CapEff        : %s\n' "$cap_desc"
     printf 'daemon 狀態   : %s\n' "$(is_running && echo "運行中(PID $(cat "${DSND_PID_FILE:-/var/run/docker-nosystemd.pid}"))" || echo '未運行')"
@@ -1662,32 +3941,33 @@ docker-nosystemd — 無 systemd 環境的 Docker 安裝與管理
 
 命令:
   install    安裝 Docker Engine + Compose v2,生成 daemon.json 並啟動(需 root)
-             單映射(pull 會 EINVAL)環境自動部署 dsnd-scrub + skopeo + docker 包裝
+             單映射(pull 會 EINVAL)環境自動部署 dsnd-scrub + skopeo + docker 包裝;
+             無特權容器(無 CAP_SYS_ADMIN 且無 user namespace)自動部署無掛載模式
   start      啟動 dockerd,冪等(已運行則跳過)(需 root)
   stop       停止 dockerd,冪等(需 root)
   restart    重啟 dockerd(需 root)
-   scrub-pull <image>[:tag]
-              下載映像 → 層 uid/gid 歸零重簽 → docker load(單映射環境的一鍵拉取)
-    pull <image>[:tag]
-               無掛載模式:skopeo 下載到本機映像庫(不經 dockerd,需 root);
-               docker run 時以 umoci 解包 + chroot 執行
-    images     列出無掛載映像庫內的映像
-    rmi <image>[:tag]
-               自無掛載映像庫刪除映像
-    run [--rm] <image> <cmd> [args...]
-               docker create → export 解出(或無掛載映像庫 umoci 解包)→ chroot 執行
-               (「窮人容器」,需 root;適用連 OCI runtime 都被沙箱焊死的環境;
-               無 ns/cgroup/proc 隔離)
-               支援 docker run 選項:-d/-e/--name/-v(快照)/-w/--entrypoint/--rm;
-               -d 容器可由 ps/stop/rm/logs 管理
-   ps         列出 chroot 容器(-d 啟動的)
-   rm <name>  刪除 chroot 容器(自動停止其進程)
-   stop <name> 停止 chroot 容器(無參 = 停 dockerd,原行為)
-   logs <name> [N] 查看 chroot 容器日誌(無參/-f/N = dockerd 日誌,原行為)
-   status     查詢運行狀態(運行中返回 0,未運行返回 1)
-  logs [N|-f] 查看 dockerd 日誌(默認 50 行,-f 跟隨)
+  status     查詢 dockerd 運行狀態(運行中返回 0,未運行返回 1)
+  logs [N|-f]
+             查看 dockerd 日誌(默認 50 行,-f 跟隨)
   doctor     環境診斷(不修改任何東西)
+  scrub-pull <image>[:tag]
+             下載映像 → 層 uid/gid 歸零重簽 → docker load(單映射環境的一鍵拉取)
   help       顯示本說明
+
+無掛載模式(需 root;部署後由 docker 包裝自動轉來,平常直接下 docker 指令即可):
+  docker pull|images|rmi|tag|save|load   映像庫 /var/lib/dsnd-images(skopeo,不經 dockerd)
+  docker run|create|start|stop|restart|kill|rm
+                                         容器 = umoci 解包 + chroot(或 proot)執行
+  docker ps|logs|exec|top|cp|inspect|stats|wait|rename|pause|unpause|update|export
+  docker volume create|ls|inspect|rm|prune
+                                         具名卷 /var/lib/dsnd-volumes
+  docker system df|prune
+  docker compose up -d|ps|logs|stop|start|restart|rm|down|pull
+                                         compose 子集(設定交真實 compose 插件正規化;需 jq;
+                                         不支援 build)
+  限制:埠號映射不生效(容器共用宿主網路)、無網路隔離;
+        未列出的 docker 子命令交真實 docker(在無特權容器內多數無法運作)
+  安裝後同一 shell 若先前執行過 docker,請先執行 hash -r
 
 選項(start/stop 支援):
   --quiet, -q   靜默模式
@@ -1700,17 +3980,23 @@ docker-nosystemd — 無 systemd 環境的 Docker 安裝與管理
   DSND_INSTALL_SCRUB=1                       強制部署 scrub 工具鏈
   DSND_SCRUB_URL=<base-url>                  dsnd-scrub 下載基底 URL
   DSND_PROXY_PORT=<port>                     scrub proxy 埠(默認 5200;單映射環境
-                                              install 自動設定並注入 registry-mirrors)
+                                               install 自動設定並注入 registry-mirrors)
   DSND_PROXY_PID_FILE / DSND_PROXY_LOG_FILE  proxy pidfile / 日誌路徑覆蓋
-  DSND_INSTALL_MOUNTLESS=1                   強制部署無掛載模式(skopeo+umoci+chroot;默認僅
-                                               「無 CAP_SYS_ADMIN 且無 user namespace」環境自動部署)
+  DSND_INSTALL_MOUNTLESS=1                   強制部署無掛載模式(默認僅「無 CAP_SYS_ADMIN
+                                               且無 user namespace」環境自動部署)
   DSND_MOUNTLESS_ROOT=<dir>                  無掛載映像庫根目錄(默認 /var/lib/dsnd-images)
+  DSND_EXECUTOR=auto|chroot|proot            無掛載容器執行器(默認 auto:實測 proot → chroot)
+  DSND_VOLUME_ROOT=<dir>                     具名卷根目錄(默認 /var/lib/dsnd-volumes)
+  DSND_REAL_DOCKER_HOME=<dir>                被接管的真實 docker CLI 存放目錄
+                                               (默認 /usr/local/lib/docker-nosystemd)
+  DSND_REAL_DOCKER=<path>                    docker 包裝轉呼叫的真實 CLI(測試用)
 EOF
     return 0
 }
 
+
 main() {
-    local _sub="${1:-}"
+    local _sub="${1:-}" _cmd
     if [[ -z "$_sub" ]]; then
         usage >&2
         return 1
@@ -1728,6 +4014,11 @@ main() {
         start)
             require_root || return 1
             shift
+            # 帶參數 = docker start <容器…>;無參(或僅 --quiet)= 啟動 dockerd
+            if [[ $# -gt 0 && "$1" != --quiet && "$1" != -q ]]; then
+                dsnd_docker start "$@"
+                return $?
+            fi
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --quiet | -q) export DSND_QUIET=1 ;;
@@ -1739,9 +4030,9 @@ main() {
         stop)
             require_root || return 1
             shift
-            # 帶容器名參數 = 停 chroot 容器;無參(或僅 --quiet)= 停 dockerd
+            # 帶參數 = docker stop <容器…>;無參(或僅 --quiet)= 停止 dockerd
             if [[ $# -gt 0 && "$1" != --quiet && "$1" != -q ]]; then
-                dsnd_cr_stop "$1"
+                dsnd_docker stop "$@"
                 return $?
             fi
             while [[ $# -gt 0 ]]; do
@@ -1754,51 +4045,39 @@ main() {
             ;;
         restart)
             require_root || return 1
+            # 帶參數 = docker restart [-t N] <容器…>;無參 = 重啟 dockerd
+            if [[ $# -gt 1 ]]; then
+                shift
+                dsnd_docker restart "$@"
+                return $?
+            fi
             do_restart
             ;;
         scrub-pull)
             shift
             do_scrub_pull "$@"
             ;;
-        pull)
-            require_root || return 1
-            shift
-            dsnd_ml_pull "$@"
-            ;;
-        images)
-            dsnd_ml_images
-            ;;
-        rmi)
-            require_root || return 1
-            shift
-            dsnd_ml_rmi "$@"
-            ;;
-        run)
-            require_root || return 1
-            shift
-            do_scrub_run "$@"
-            ;;
-        ps)
-            dsnd_cr_ps
-            ;;
-        rm)
-            shift
-            dsnd_cr_rm "${1:?用法:docker-nosystemd rm <容器名>}"
-            ;;
         status)
             do_status
             ;;
         logs)
             shift
-            # 第一參為 -f 或純數字 = dockerd 日誌(原行為);其他 = chroot 容器日誌
+            # 第一參為 -f、--follow 或純數字 = dockerd 日誌(原行為);其他 = 容器日誌
             if [[ $# -gt 0 && "$1" != -f && "$1" != --follow && ! "$1" =~ ^[0-9]+$ ]]; then
-                dsnd_cr_logs "$1" "${2:-}"
+                require_root || return 1
+                dsnd_docker logs "$@"
                 return $?
             fi
             do_logs "$@"
             ;;
         doctor)
             do_doctor
+            ;;
+        pull | run | create | ps | rm | kill | exec | inspect | top | cp | rename | wait | port | stats | pause | unpause | update | export | events | diff | commit | attach | images | rmi | image | save | load | tag | system | container | volume | compose)
+            require_root || return 1
+            _cmd="$_sub"
+            shift
+            dsnd_docker "$_cmd" "$@"
             ;;
         *)
             warn "未知命令:$_sub(使用 --help 查看用法)"
