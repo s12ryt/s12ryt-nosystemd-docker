@@ -3,6 +3,8 @@
 在**沒有 systemd 的環境**中安裝並運行 Docker 的單檔案腳本 — 專為「Docker 裡面的 VPS」(容器型 VPS / LXC / chroot 環境)設計。
 
 自動完成:Docker Engine + Compose v2 安裝、核心能力探測(iptables / bridge / overlay)、`daemon.json` 降級配置、開機自啟注入,全程冪等,可重複執行。
+有些容器平台把 `mount` / `unshare` / user namespace 全部封死(無 `CAP_SYS_ADMIN`,連 `unshare -U` 也被拒)。此時 dockerd 自己的層存儲必死,腳本會自動啟用**無掛載模式**:`docker pull / run` 改走 skopeo + umoci + chroot,不經 dockerd(見下方「無掛載模式」章節)。
+
 
 ## 一鍵安裝
 
@@ -57,9 +59,11 @@ sudo bash src/docker-nosystemd.sh install
 | `stop` | 停止 dockerd(TERM → 15s → KILL;冪等) | ✅ |
 | `restart` | 重啟 dockerd | ✅ |
 | `scrub-pull <image>` | 下載映像 → 層歸零重簽 → `docker load`(單映射環境的 pull 替代) | ❌ |
-| `run [--rm] <image> <cmd>` | `docker create` → `export` 解出 → `chroot` 執行(「窮人容器」,見 scrub 章節;支援 -e/-v/-d/-w/--entrypoint/--name 等 docker run 選項) | ✅ |
+| `run [--rm] <image> <cmd>` | 解出映像(`docker export`;無掛載模式改由 umoci 解包)→ `chroot` 執行(「窮人容器」,見下節;支援 -e/-v/-d/-w/--entrypoint/--name 等 docker run 選項) | ✅ |
 | `ps` / `rm <name>` | chroot 容器列表 / 刪除(僅 -d 建立的持久容器) | ✅ |
 | `stop` / `logs` | 無參 = dockerd;帶容器名 = chroot 容器 | ✅ |
+| `pull <image>[:tag]` | 無掛載模式:skopeo 下載到本機映像庫 `/var/lib/dsnd-images`(不經 dockerd);`docker pull` 已自動轉發 | ✅ |
+| `images` / `rmi <image>` | 無掛載映像庫:列出 / 刪除映像(`docker images` / `docker rmi` 已自動轉發) | ❌ / ✅ |
 | `status` | 查詢狀態(運行中返回 0,未運行返回 1) | ❌ |
 | `logs [N\|-f]` | 查看 dockerd 日誌(默認 50 行,`-f` 跟隨) | ❌ |
 | `doctor` | 環境診斷(不修改任何東西) | ❌ |
@@ -71,6 +75,8 @@ DSND_FORCE_NET_MODE=full|noiptables|none   # 強制網路模式(跳過自動探�
 DSND_FORCE_STORAGE=overlay2|vfs            # 強制存儲驅動
 DSND_FORCE_INSTALL=1                       # 強制重裝 engine
 DSND_USERNS_MODE=auto|never|force          # dockerd 啟動包裝(見下節)
+DSND_INSTALL_MOUNTLESS=1                  # 強制部署無掛載模式(默認僅「無 CAP_SYS_ADMIN 且無 userns」環境自動部署)
+DSND_MOUNTLESS_ROOT=<dir>                 # 無掛載映像庫根目錄(默認 /var/lib/dsnd-images)
 ```
 
 `start` / `stop` 支援 `--quiet, -q` 靜默模式。
@@ -116,12 +122,12 @@ DSND_USERNS_MODE=auto|never|force          # dockerd 啟動包裝(見下節)
 ## 測試
 
 ```bash
-bash tests/run-tests.sh              # 單元測試(bash mini 框架,227 斷言;單文件逾時自動標記 TIMEOUT)
+bash tests/run-tests.sh              # 單元測試(bash mini 框架,15 檔 422 斷言;單文件逾時自動標記 TIMEOUT)
 bash tests/run-tests.sh && shellcheck install.sh src/docker-nosystemd.sh
 bash tests/integration/test_install_debian.sh   # 需 root + 無 systemd 的 Debian
 ```
 
-- 單元測試覆蓋:發行版 / init 偵測、`daemon.json` 降級矩陣、自啟注入冪等、pidfile 生命週期、CLI 行為、一鍵安裝入口。
+- 單元測試覆蓋:發行版 / init 偵測、`daemon.json` 降級矩陣、自啟注入冪等、pidfile 生命週期、CLI 行為、一鍵安裝入口、無掛載模式(pull / images / rmi、包裝轉發、映像 config 載入、rootfs 物化)。
 - 整合測試已於 WSL Debian 13(關閉 systemd)實機驗證:官方源安裝 docker-ce + Compose v2 → 啟動 → `docker run --rm busybox true` smoke 通過;從零純淨安裝(移除既有 engine)同樣通過。
 
 ## 映像清洗工具(scrub,已整合進一鍵安裝)
@@ -157,14 +163,38 @@ docker ps                                       # 列出 -d 建立的 chroot 容
 docker logs web && docker stop web && docker rm web
 ```
 
-- **選項支援**:`--rm`(跑完清 rootfs)/`-d` 後台(持久容器,記 PID 與日誌供 ps/logs/stop/rm 管理)/`-e VAR=VAL` 注入環境/`-v HOST:CONT`(**單向快照複製**,chroot 無法共享掛載;HOST 不存在自動建)/`-w` 工作目錄/`--entrypoint` 覆寫/`--name` 命名;`-i -t -p --network -u --restart` 等照 docker 語義忽略(無 ns 隔離,服務端口直接監聽 host 網路)
+- **選項支援**:`--rm`/`-d` 後台(持久容器,記 PID 與日誌供 ps/logs/stop/rm 管理;同名容器拒絕)/`-e VAR=VAL` 注入環境/`-v HOST:CONT`(**單向快照複製**,chroot 無法共享掛載;HOST 不存在自動建)/`-w` 工作目錄/`--entrypoint` 覆寫/`--name` 命名;`-i -t -p --network -u --restart` 等照 docker 語義忽略(無 ns 隔離,服務端口直接監聽 host 網路)。每次 `run` 以獨立目錄(`/var/lib/dsnd-chroot/runs/<容器名>`)解包:同映像並行容器互不干擾,前台跑完即清,`-d` 容器以 `docker rm` 連同 rootfs 清理
 - 無 `--name` 的 `-d` 自動命名 `dsnd-<時間戳>`;前台執行(無 `-d`)為臨時性質
 - **管理**:`docker-nosystemd ps / rm <name> / stop <name> / logs <name>`(`stop`/`logs` 無參時仍指 dockerd);docker 包裝攔截 `docker ps/rm/stop/logs` 同步轉發
 - **限制(誠實標註)**:無 namespace / cgroup 隔離、rootfs 內沒有 `/proc` — busybox 工具、腳本、靜態服務可用;讀 `/proc` 的複雜應用(部分 Go/nginx)可能不行
 
+## 無掛載模式(mountless)
+
+無 `CAP_SYS_ADMIN` 的容器,前兩節還能靠 user namespace 包裝或映像清洗繞過;但有些平台(如緊縮的 seccomp 設定、gVisor 類沙箱)連 `unshare -U` 也拒絕,此時 **dockerd 自己的層存儲必死**:graphdriver(`vfs` / `overlay2`)死在 `unshare(CLONE_NEWNS)`,containerd image store 死在 bind 臨時掛載 — `docker pull` / `load` / `run` 在**任何存儲驅動**下都失敗(`failed to register layer: unshare: operation not permitted`)。
+
+`install` 偵測到此環境會自動部署無掛載模式(也可 `DSND_INSTALL_MOUNTLESS=1` 強制),改走不經 dockerd 層存儲的路線:
+
+- `skopeo` + `umoci` — apt / apk 自動安裝
+- `/usr/local/bin/docker` 包裝 — `docker pull / images / rmi` 與 `docker run / ps / rm / stop / logs` 全部轉發到本模式(絕對路徑 `/usr/bin/docker` 可繞過)
+
+```bash
+docker pull busybox:latest                # → skopeo 下載到 /var/lib/dsnd-images
+docker images                            # 列出無掛載映像庫
+docker run --rm busybox:latest echo hi   # → umoci 解包成 rootfs → chroot 執行
+docker run -d --name web -e PORT=8080 nginx:alpine
+docker ps && docker logs web && docker stop web && docker rm web
+docker rmi nginx:alpine
+```
+
+- 映像存放於 `/var/lib/dsnd-images/images/<映像名>/`(`/`、`:` 轉 `_`;OCI layout;`DSND_MOUNTLESS_ROOT` 可改);刪除語意(whiteout / 不透明目錄)、硬連結與 file capability xattr 由 umoci 正確還原
+- `docker run` 沿用上一節 `run` 子命令的全部選項與限制;另會套用映像的 `ENV` / `WORKDIR`(用戶 `-e` / `-w` 可覆蓋),並注入宿主 `/etc/resolv.conf`(保 DNS)與基本 `/dev` 節點(權限允許時)
+- `docker-nosystemd doctor` 顯示 `無掛載模式` 部署狀態;`docker-nosystemd pull / images / rmi` 為等效手動命令
+- **不支援**:`docker compose`、端口映射、網路隔離、`docker load`;`-v` 僅單向快照複製
+- 需要完整 Docker(含 compose)時,只能由宿主放寬:`docker run --privileged`,或 `--cap-add SYS_ADMIN --security-opt seccomp=unconfined`
+
 ## 已知限制
 
-- Alpine 路徑已實作並通過單元測試,但未實機驗證。
+- Alpine 路徑(install 全流程)已實作並通過單元測試,但未實機驗證;無掛載模式的函數級流程(pull/images/run/run -d/ps/stop/rm/rmi)已於 Alpine 無特權容器(apk 版 skopeo/umoci)實機驗證通過。
 - 極舊核心連 `vfs` 存儲都無法掛載時,腳本會明確報錯退出(不做進一步降級)。
 - `rc.local` 自啟依賴容器內存在 init 進程;純 `profile.d` 注入在無 init 容器仍有效(首個登入時啟動)。
-- **無特權容器(無 `CAP_SYS_ADMIN`)的硬限制**:dockerd 可以 `vfs` + `bridge=none` 模式啟動,但 Docker 註冊映像層時必須調用 `unshare(CLONE_NEWNS)`(安全隔離),缺該 capability 時 `docker pull` / `docker load` 會報 `failed to register layer: unshare: operation not permitted`。這是 Docker 上游設計([moby#22139](https://github.com/moby/moby/issues/22139)),無任何 daemon.json 選項可繞過。緩解方式依優先級:**①核心允許 unprivileged userns 時**,腳本自動以 user namespace 包裝模式啟動(見上節);**②宿主以特權模式(`--privileged`)運行容器**;③兩者皆不可行時只能換環境或改用無權限方案(如 uDocker/PROot)。安裝腳本會在此情境提前警告,`doctor` 會顯示 `unshare` / `user namespace` / `Seccomp` / `CapEff` / `userns 包裝模式` 精確狀態供判定。
+- **無特權容器(無 `CAP_SYS_ADMIN`)的硬限制**:dockerd 可以 `vfs` + `bridge=none` 模式啟動,但 Docker 註冊映像層時必須隔離掛載點 — graphdriver(`vfs` / `overlay2`)靠 `unshare(CLONE_NEWNS)`,containerd image store 靠 bind 臨時掛載 — 缺該 capability 時 `docker pull` / `docker load` 在**任何存儲驅動**下都會報 `failed to register layer: unshare: operation not permitted`。這是 Docker 上游設計([moby#22139](https://github.com/moby/moby/issues/22139)),無任何 daemon.json 選項可繞過。緩解方式依優先級:**①核心允許 unprivileged userns 時**,腳本自動以 user namespace 包裝模式啟動(見上節);**②userns 也不可用時**,腳本自動部署無掛載模式(`docker pull / run` 走 skopeo + umoci + chroot,見上節);**③需要完整 Docker(含 compose)時,宿主以特權模式運行容器**(`--privileged`,或 `--cap-add SYS_ADMIN --security-opt seccomp=unconfined`)。安裝輸出會在此情境明確警告,`doctor` 會顯示 `unshare` / `user namespace` / `Seccomp` / `CapEff` / `userns 包裝模式` / `無掛載模式` 狀態供判定。

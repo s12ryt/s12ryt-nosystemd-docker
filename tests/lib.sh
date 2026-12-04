@@ -99,4 +99,9 @@ t_tmpdir() {
 _t_cleanup() {
   [[ -n "$_t_tmpdir" && -d "$_t_tmpdir" ]] && rm -rf "$_t_tmpdir"
 }
+# 單檔直跑(非經 run-tests.sh)時的結果摘要
+summary() { # <name>
+  printf 'SUMMARY %s run=%d passed=%d failed=%d\n' "$1" "$_DSND_TESTS_RUN" "$_DSND_TESTS_PASSED" "$_DSND_TESTS_FAILED"
+  [[ "$_DSND_TESTS_FAILED" -eq 0 ]]
+}
 trap _t_cleanup EXIT

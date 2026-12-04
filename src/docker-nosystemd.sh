@@ -11,6 +11,24 @@
 #     (full → noiptables → none),storage overlay2 失敗回退 vfs
 #   - 冪等自啟動配置:/etc/rc.local + /etc/profile.d/
 #   - 有 systemd 的機器自動退回 systemctl enable --now docker
+#   - 無掛載模式:無 CAP_SYS_ADMIN 且無 user namespace 的容器(dockerd 層存儲必死)
+#     自動改走 skopeo + umoci + chroot,讓 docker pull / run 可用(不支援 compose)
+#
+# 功能索引(實現位置,依檔案順序;新增函數後重算行號):
+#   環境偵測(detect_distro detect_init) L85-126
+#   daemon.json 生成與日誌降級分析(build_daemon_json write_daemon_config analyze_log_hint dump_log_tail) L132-195
+#   能力探測與網路模式判定(probe_iptables_ok probe_overlay_mount_ok probe_unshare_mount_ok probe_unshare_userns_ok probe_userns_range_map_ok next_net_mode) L199-328
+#   dockerd 啟停(is_running wait_daemon_ready launch_dockerd_userns_range do_start do_stop do_restart do_status do_logs) L332-494
+#   開機自啟(render_autostart_snippet inject_autostart) L498-548
+#   Docker 安裝(require_root setup_docker_apt_repo ensure_free_space install_docker_apt install_docker_alpine ensure_compose install_self) L552-683
+#   模式判定(scrub_needed mountless_needed) L687-696
+#   scrub proxy(proxy_pidfile proxy_running proxy_start proxy_stop) L702-746
+#   共用工具(dsnd_pkg_install _dsnd_goarch _dsnd_ref_norm _dsnd_img_safe _dsnd_tpl_fill _dsnd_write_docker_wrapper) L749-840
+#   映像清洗(install_scrub_tools do_scrub_pull) L847-913
+#   chroot 容器執行(do_scrub_run dsnd_cr_ps dsnd_cr_stop dsnd_cr_rm dsnd_cr_logs) L954-1167
+#   無掛載模式(install_mountless_tools dsnd_ml_pull dsnd_ml_images dsnd_ml_rmi _dsnd_materialize _dsnd_inject_runtime_files) L1185-1406
+#   安裝編排(provision_with_fallback do_install) L1409-1532
+#   摘要 / 診斷 / 用法 / 入口(print_summary do_doctor usage main) L1534-1808
 #
 # 用法:
 #   sudo ./docker-nosystemd.sh install          # 一鍵安裝 + 配置 + 啟動
@@ -46,11 +64,16 @@ set -u
 # DSND_PROXY_LOG_FILE  scrub proxy 日誌(默認 /var/log/dsnd-scrub-proxy.log)
 # DSND_SKOPEO_BIN      scrub-pull 用 skopeo 命令(默認 skopeo)
 # DSND_DOCKER_BIN      scrub-pull 用 docker 命令(默認 docker)
+# DSND_INSTALL_MOUNTLESS =1 強制部署無掛載模式(默認僅「無 CAP_SYS_ADMIN 且無 userns」環境自動部署)
+# DSND_MOUNTLESS_ROOT  無掛載映像庫根目錄(默認 /var/lib/dsnd-images)
+# DSND_UMOCI_BIN       無掛載模式用 umoci 命令(默認 umoci)
+# DSND_RESOLV_CONF     注入容器的 resolv.conf 來源(默認 /etc/resolv.conf)
 
 AUTOSTART_BEGIN="# BEGIN docker-nosystemd autostart"
 AUTOSTART_END="# END docker-nosystemd autostart"
 DSND_NET_MODE_RESULT=""
 DSND_STORAGE_RESULT=""
+DSND_MOUNTLESS_ACTIVE="${DSND_MOUNTLESS_ACTIVE:-0}"
 
 log() { printf '[docker-nosystemd] %s\n' "$*"; }
 warn() { printf '[docker-nosystemd] 警告: %s\n' "$*" >&2; }
@@ -665,6 +688,13 @@ scrub_needed() {
     userns_wrap_needed && ! probe_userns_range_map_ok
 }
 
+# 是否為「無掛載模式」環境:無 CAP_SYS_ADMIN(mount ns 不可用)且連 user namespace
+# 也沒有 → dockerd 的層存儲(vfs/overlay2/containerd snapshotter)全都 EPERM,
+# pull/load/run 必死;唯一解是繞過 dockerd:skopeo + umoci + chroot。
+mountless_needed() {
+    ! probe_unshare_mount_ok && ! userns_wrap_needed
+}
+
 # ── 本地 scrub proxy 生命週期(docker pull 透明清洗)──
 # dsnd-scrub proxy 在 127.0.0.1:DSND_PROXY_PORT 提供 pull-through registry,
 # 層 uid/gid 歸零重簽後回供;daemon.json registry-mirrors 指向它。
@@ -715,54 +745,63 @@ proxy_stop() {
     return 0
 }
 
-# 部署映像清洗工具(僅 scrub 環境;DSND_INSTALL_SCRUB=1 強制):
-#   1. dsnd-scrub 靜態二進制(GitHub Release 下載,鉤子 DSND_SCRUB_URL 覆蓋基底 URL)
-#   2. skopeo(apt/apk,無 daemon 的映像下載器)
-#   3. /usr/local/bin/docker 包裝:攔 `docker pull REF` 轉發 scrub-pull,其餘原樣透傳
-# 任何一步失敗僅 warn 不 die(scrub 是增益功能)。
-install_scrub_tools() {
-    if [[ "${DSND_INSTALL_SCRUB:-0}" != "1" ]] && ! scrub_needed; then
-        return 0
-    fi
-    # 先冪等停舊 scrub proxy,釋放其佔用的 dsnd-scrub 二進制 —
-    # 否則 curl 下載覆蓋執行中的二進制會 ETXTBSY(curl: (23) write 失敗)。
-    # (do_install 中本函數在 provision/do_stop 之前執行,舊 proxy 此時仍在運行)
-    proxy_stop || true
-    local bindir="${DSND_BIN_DIR:-/usr/local/bin}"
-    local arch
-    case "$(uname -m)" in
-        x86_64) arch="amd64" ;;
-        aarch64 | arm64) arch="arm64" ;;
-        *) warn "dsnd-scrub 未支援此架構($(uname -m)),跳過 scrub 工具部署"; return 1 ;;
-    esac
-    local base_url="${DSND_SCRUB_URL:-https://github.com/s12ryt/s12ryt-nosystemd-docker/releases/download/v1.1.2-scrub}"
-    local scrubbin="${DSND_SCRUB_BIN:-$bindir/dsnd-scrub}"
-    mkdir -p "$bindir"
-    if curl -fsSL -o "$scrubbin" "$base_url/dsnd-scrub-linux-$arch"; then
-        chmod +x "$scrubbin"
-        log "dsnd-scrub 二進制已部署:$scrubbin"
+# 以發行版套件管理器安裝套件(apt / apk;輸出靜默);無套件管理器或安裝失敗回傳非零
+dsnd_pkg_install() { # <pkg...>
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq >/dev/null 2>&1 || true
+        apt-get install -y -qq "$@" >/dev/null 2>&1
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --quiet "$@" >/dev/null 2>&1
     else
-        rm -f "$scrubbin"
-        warn "dsnd-scrub 下載失敗($base_url/dsnd-scrub-linux-$arch);可用 DSND_SCRUB_URL 覆蓋或手動部署"
         return 1
     fi
-    if ! command -v "${DSND_SKOPEO_BIN:-skopeo}" >/dev/null 2>&1; then
-        log "安裝 skopeo(無 daemon 映像下載器)…"
-        if command -v apt-get >/dev/null 2>&1; then
-            apt-get update -qq >/dev/null 2>&1 || true
-            apt-get install -y -qq skopeo >/dev/null 2>&1 || warn "skopeo 安裝失敗(apt);scrub-pull 將不可用"
-        elif command -v apk >/dev/null 2>&1; then
-            apk add --quiet skopeo >/dev/null 2>&1 || warn "skopeo 安裝失敗(apk);scrub-pull 將不可用"
-        else
-            warn "找不到套件管理器安裝 skopeo;scrub-pull 將不可用"
-        fi
-    fi
-    # docker 包裝:攔 pull/run/ps/rm/stop/logs 轉發 chroot 容器體系;
-    # 本腳本內部以絕對路徑 /usr/bin/docker 呼叫避免遞迴
-    cat > "$bindir/docker" <<'WRAPPER'
+}
+
+_dsnd_goarch() { # uname -m → skopeo --override-arch 用的 GOARCH(其他架構原樣)
+    case "$(uname -m)" in
+        x86_64) echo amd64 ;;
+        aarch64 | arm64) echo arm64 ;;
+        *) uname -m ;;
+    esac
+}
+
+_dsnd_ref_norm() { # <image[:tag]> — 無 tag 且非 @digest 時補 :latest(docker pull 語義)
+    local ref="$1"
+    [[ "${ref##*/}" != *:* && "$ref" != *@* ]] && ref="$ref:latest"
+    printf '%s\n' "$ref"
+}
+
+_dsnd_img_safe() { # <ref> → 檔名安全形式(/ 與 : 轉 _)
+    local s="${1//\//_}"
+    printf '%s\n' "${s//:/_}"
+}
+
+# 成對參數 <token> <value> 依序代入 <template> 後印到 stdout。
+# 不用 ${var//tok/val}:bash 5.2 起 val 內的 & 代表「符合的字串」,會弄壞 guard 的 2>&1 / &&。
+_dsnd_tpl_fill() { # <template> <token> <value> [<token> <value>…]
+    local tpl="$1" out rest tok val
+    shift
+    while [[ $# -ge 2 ]]; do
+        tok="$1" val="$2"
+        shift 2
+        out="" rest="$tpl"
+        while [[ "$rest" == *"$tok"* ]]; do
+            out+="${rest%%"$tok"*}$val"
+            rest="${rest#*"$tok"}"
+        done
+        tpl="$out$rest"
+    done
+    printf '%s\n' "$tpl"
+}
+
+# 寫 docker CLI 包裝(POSIX sh):`docker pull REF` 經 guard 轉發 <pull_sub>,run/ps/rm(+extra)/
+# stop/logs 轉發 docker-nosystemd,其餘透傳真實 docker CLI;scrub 與無掛載模式共用,後部署者覆蓋。
+_dsnd_write_docker_wrapper() { # <bindir> <pull_note> <pull_sub> <pull_guard> <extra_cmds>
+    local tpl
+    tpl="$(cat <<'WRAPPER'
 #!/bin/sh
 # BEGIN docker-nosystemd pull interceptor
-# 攔 `docker pull REF`(轉發映像清洗)與 run/ps/rm/stop/logs(轉發 chroot
+# 攔 `docker pull REF`(轉發 @PULL_NOTE@)與 run/ps/rm/stop/logs(轉發 chroot
 # 容器體系);其餘命令原樣透傳真實 docker CLI。路徑可由環境變量覆蓋。
 REAL=${DSND_REAL_DOCKER:-/usr/bin/docker}
 DSND=${DSND_BIN_DIR:-/usr/local/bin}/docker-nosystemd
@@ -770,12 +809,11 @@ SCRUB=${DSND_SCRUB_BIN:-/usr/local/bin/dsnd-scrub}
 [ -x "$DSND" ] || exec "$REAL" "$@"
 case "$1" in
     pull)
-        if [ -n "$2" ] && [ -z "$3" ] && [ -x "$SCRUB" ] \
-            && command -v skopeo >/dev/null 2>&1; then
-            exec "$DSND" scrub-pull "$2"
+        if [ -n "$2" ] && [ -z "$3" ] && @PULL_GUARD@; then
+            exec "$DSND" @PULL_SUB@ "$2"
         fi
         ;;
-    run|ps|rm)
+    run|ps|rm@EXTRA@)
         exec "$DSND" "$@"
         ;;
     stop)
@@ -796,7 +834,49 @@ esac
 exec "$REAL" "$@"
 # END docker-nosystemd pull interceptor
 WRAPPER
-    chmod +x "$bindir/docker"
+)"
+    _dsnd_tpl_fill "$tpl" @PULL_NOTE@ "$2" @PULL_SUB@ "$3" @PULL_GUARD@ "$4" @EXTRA@ "${5:-}" > "$1/docker"
+    chmod +x "$1/docker"
+}
+
+# 部署映像清洗工具(僅 scrub 環境;DSND_INSTALL_SCRUB=1 強制):
+#   1. dsnd-scrub 靜態二進制(GitHub Release 下載,鉤子 DSND_SCRUB_URL 覆蓋基底 URL)
+#   2. skopeo(apt/apk,無 daemon 的映像下載器)
+#   3. /usr/local/bin/docker 包裝:攔 `docker pull REF` 轉發 scrub-pull,其餘原樣透傳
+# 任何一步失敗僅 warn 不 die(scrub 是增益功能)。
+install_scrub_tools() {
+    if [[ "${DSND_INSTALL_SCRUB:-0}" != "1" ]] && ! scrub_needed; then
+        return 0
+    fi
+    # 先冪等停舊 scrub proxy,釋放其佔用的 dsnd-scrub 二進制 —
+    # 否則 curl 下載覆蓋執行中的二進制會 ETXTBSY(curl: (23) write 失敗)。
+    # (do_install 中本函數在 provision/do_stop 之前執行,舊 proxy 此時仍在運行)
+    proxy_stop || true
+    local bindir="${DSND_BIN_DIR:-/usr/local/bin}"
+    local arch
+    arch="$(_dsnd_goarch)"
+    case "$arch" in
+        amd64 | arm64) ;;
+        *) warn "dsnd-scrub 未支援此架構($arch),跳過 scrub 工具部署"; return 1 ;;
+    esac
+    local base_url="${DSND_SCRUB_URL:-https://github.com/s12ryt/s12ryt-nosystemd-docker/releases/download/v1.1.2-scrub}"
+    local scrubbin="${DSND_SCRUB_BIN:-$bindir/dsnd-scrub}"
+    mkdir -p "$bindir"
+    if curl -fsSL -o "$scrubbin" "$base_url/dsnd-scrub-linux-$arch"; then
+        chmod +x "$scrubbin"
+        log "dsnd-scrub 二進制已部署:$scrubbin"
+    else
+        rm -f "$scrubbin"
+        warn "dsnd-scrub 下載失敗($base_url/dsnd-scrub-linux-$arch);可用 DSND_SCRUB_URL 覆蓋或手動部署"
+        return 1
+    fi
+    if ! command -v "${DSND_SKOPEO_BIN:-skopeo}" >/dev/null 2>&1; then
+        log "安裝 skopeo(無 daemon 映像下載器)…"
+        dsnd_pkg_install skopeo || warn "skopeo 安裝失敗(或找不到套件管理器);scrub-pull 將不可用"
+    fi
+    # shellcheck disable=SC2016  # guard 內的 $SCRUB 由包裝(POSIX sh)執行期展開
+    _dsnd_write_docker_wrapper "$bindir" "映像清洗 scrub-pull" scrub-pull \
+        '[ -x "$SCRUB" ] && command -v skopeo >/dev/null 2>&1' ""
     log "docker 包裝已部署:$bindir/docker(pull 清洗轉發;run/ps/rm/stop/logs 轉發 chroot 容器體系)"
     log "注意:docker compose 內建的自動 pull 不經包裝;compose 環境請先 docker pull 各映像再 up"
 }
@@ -805,14 +885,9 @@ WRAPPER
 # 鉤子:DSND_SKOPEO_BIN / DSND_SCRUB_BIN / DSND_DOCKER_BIN(默認 docker)
 do_scrub_pull() {
     local ref="${1:?用法:docker-nosystemd scrub-pull <image>[:tag]}"
-    # 補全 tag(docker pull busybox 等同 busybox:latest):ref 不帶 tag 時
-    # skopeo docker-archive 產出的 manifest.json RepoTags 為空 → docker load
-    # 後映像無 tag(僅 Loaded image ID),docker run <ref> 找不到本地映像
-    # 又觸發原生 pull 反而失敗。basename(最後 / 後)不含 : 且非 @digest 才補。
-    local _base="${ref##*/}"
-    if [[ "$_base" != *:* && "$ref" != *@* ]]; then
-        ref="${ref}:latest"
-    fi
+    # 無 tag 時補 :latest(docker pull 語義):否則 skopeo docker-archive 的 RepoTags
+    # 為空,docker load 後映像無 tag,docker run <ref> 會觸發原生 pull 反而失敗
+    ref="$(_dsnd_ref_norm "$ref")"
     local scrubbin="${DSND_SCRUB_BIN:-/usr/local/bin/dsnd-scrub}"
     local skopeobin="${DSND_SKOPEO_BIN:-skopeo}"
     local dockerbin="${DSND_DOCKER_BIN:-docker}"
@@ -837,20 +912,34 @@ do_scrub_pull() {
     log "完成:$ref 已以清洗後形式載入(屬主全為 root:root)"
 }
 
-# 解析 JSON 字串陣列(["a","b"])為逐行輸出(供 mapfile);空/null 輸出空。
-# 簡化解析:僅適用映像 Entrypoint/Cmd 這類簡單詞元素(無內嵌逗號/引號)。
-_dsnd_json_arr_to_args() {
-    local s="${1:-}"
-    s="${s#\[}"
-    s="${s%\]}"
-    [[ -z "$s" || "$s" == "null" ]] && return 0
-    local part
-    local IFS=','
-    for part in $s; do
-        part="${part#\"}"
-        part="${part%\"}"
-        part="${part//\\\"/\"}"
-        printf '%s\n' "$part"
+# 解析 JSON 陣列為逐行輸出(供 mapfile):可多行縮排、元素可含逗號與轉義引號
+# (skopeo inspect 的真實輸出格式);空陣列/null/非陣列輸出空。
+_dsnd_json_arr_to_args() { # <[ ... ]>
+    local s="${1:-}" elem ch
+    s="${s#"${s%%[![:space:]]*}"}"
+    [[ "$s" == \[* ]] || return 0
+    s="${s:1}"
+    while [[ -n "$s" ]]; do
+        s="${s#"${s%%[![:space:],]*}"}"
+        [[ "$s" != "]"* ]] || break
+        if [[ "$s" == \"* ]]; then
+            elem=""
+            s="${s:1}"
+            while [[ -n "$s" && "$s" != \"* ]]; do
+                ch="${s:0:1}"
+                s="${s:1}"
+                if [[ "$ch" == \\ && -n "$s" ]]; then
+                    ch="${s:0:1}"
+                    s="${s:1}"
+                fi
+                elem+="$ch"
+            done
+            s="${s:1}"
+        else
+            elem="${s%%[,]*}"
+            s="${s#*,}"
+        fi
+        printf '%s\n' "$elem"
     done
     return 0
 }
@@ -894,15 +983,10 @@ do_scrub_run() {
     local -a cmd=()
     [[ $# -gt 0 ]] && cmd=("$@")
     local dockerbin="${DSND_DOCKER_BIN:-docker}"
-    # docker 語義:未指定命令時用映像默認 ENTRYPOINT+CMD(docker image inspect)
-    local -a img_ep=() img_cmd=()
-    if [[ ${#cmd[@]} -eq 0 || -z "$entrypoint" ]]; then
-        local _j
-        _j="$("$dockerbin" image inspect --format '{{json .Config.Entrypoint}}' "$image" 2>/dev/null || true)"
-        mapfile -t img_ep < <(_dsnd_json_arr_to_args "$_j")
-        _j="$("$dockerbin" image inspect --format '{{json .Config.Cmd}}' "$image" 2>/dev/null || true)"
-        mapfile -t img_cmd < <(_dsnd_json_arr_to_args "$_j")
-    fi
+    # 映像 config:ENTRYPOINT/CMD(docker 語義的默認命令)、ENV、WORKDIR(未給 -w 時)
+    local -a img_ep=() img_cmd=() img_env=()
+    local img_wd=""
+    _dsnd_load_image_config "$image" img_ep img_cmd img_env img_wd
     if [[ -n "$entrypoint" ]]; then
         # --entrypoint 覆寫:entrypoint + (用戶 cmd 或映像 CMD)
         [[ ${#cmd[@]} -eq 0 ]] && cmd=("${img_cmd[@]}")
@@ -915,19 +999,20 @@ do_scrub_run() {
     fi
     [[ ${#cmd[@]} -gt 0 ]] || die "未指定要執行的命令,且映像無默認 CMD(用法:docker-nosystemd run [選項] <image> [cmd...])"
     local base="${DSND_CHROOT_ROOT:-/var/lib/dsnd-chroot}"
-    local cid
-    cid="$("$dockerbin" create "$image" 2>/dev/null)" || die "docker create 失敗(映像存在嗎?$image)"
-    local safe="${image//\//_}"
-    safe="${safe//:/_}"
-    local rootfs="$base/$safe"
-    rm -rf "$rootfs"
-    mkdir -p "$rootfs"
-    if ! "$dockerbin" export "$cid" | tar -x -C "$rootfs"; then
-        "$dockerbin" rm "$cid" >/dev/null 2>&1 || true
-        rm -rf "$rootfs"
-        die "docker export/解出失敗(映像:$image)"
+    # 每次執行獨立 rootfs 目錄(-d:runs/<容器名>;前台:runs/run-<pid>-<rand>):
+    # 同映像並行容器互不覆蓋;-d 容器由 rm 清理,前台跑完即清
+    local dir rootfs="" crdir=""
+    if [[ $detach -eq 1 ]]; then
+        [[ -z "$name" ]] && name="dsnd-$(date +%s)-$RANDOM"
+        [[ ! -e "$base/containers/$name" ]] || die "容器名已存在:$name(以 docker rm $name 刪除後重試)"
+        dir="$base/runs/$name"
+    else
+        dir="$base/runs/run-$$-$RANDOM"
     fi
-    "$dockerbin" rm "$cid" >/dev/null 2>&1 || true
+    if ! rootfs="$(_dsnd_materialize "$image" "$dir")"; then
+        die "無法取得映像 rootfs:$image(請先 docker pull;若 pull 亦失敗,此環境需宿主以特權模式運行容器)"
+    fi
+    _dsnd_inject_runtime_files "$rootfs"
     # -v 快照複製(chroot 無法共享掛載:單向副本,容器內修改不回寫)
     local vol hpath cpath
     for vol in "${vols[@]}"; do
@@ -945,34 +1030,33 @@ do_scrub_run() {
             log "-v $vol:宿主路徑不存在,已建立空目錄"
         fi
     done
-    # -e 環境變量(chroot exec 繼承)
-    local kv
-    for kv in "${envs[@]}"; do
-        export "${kv:?}"
-    done
+    # 容器環境變量:映像 ENV 先、用戶 -e 後(可覆蓋);經 env 傳入 chroot,
+    # 不污染外層腳本(映像 PATH 可能使 chroot/nohup 找不到)
+    local -a child_env=("${img_env[@]}" "${envs[@]}")
     # 容器註冊(-d 持久容器供 ps/stop/rm/logs 管理;前台跑完即清)
-    local crdir=""
     if [[ $detach -eq 1 ]]; then
-        [[ -z "$name" ]] && name="dsnd-$(date +%s)-$RANDOM"
         crdir="$base/containers/$name"
         mkdir -p "$crdir"
     fi
-    # 命令組裝(-w 以內層 sh -c cd;entrypoint 已併入 cmd)
+    # 命令組裝:未給 -w 沿用映像 WORKDIR(docker 語義,目錄不存在則建立);
+    # -w 以內層 sh -c cd;entrypoint 已併入 cmd
+    [[ -z "$workdir" && "$img_wd" == /* ]] && workdir="$img_wd"
     local -a exec_cmd=("${cmd[@]}")
     if [[ -n "$workdir" ]]; then
+        [[ "$workdir" != /* || -d "$rootfs$workdir" ]] || mkdir -p "$rootfs$workdir"
         # shellcheck disable=SC2016  # $0/$@ 需在 rootfs 內的 sh 展開
         exec_cmd=(/bin/sh -c 'cd "$0" >/dev/null 2>&1 || exit 1; exec "$@"' "$workdir" "${cmd[@]}")
     fi
     local rc=0
     if [[ $detach -eq 1 ]]; then
         local logfile="${DSND_CHROOT_LOG:-/var/log/dsnd-chroot.log}"
-        nohup chroot "$rootfs" "${exec_cmd[@]}" >> "$logfile" 2>&1 &
+        nohup env "${child_env[@]}" chroot "$rootfs" "${exec_cmd[@]}" >> "$logfile" 2>&1 &
         local bgpid=$!
         {
             echo "NAME=$name"
             echo "IMAGE=$image"
             echo "PID=$bgpid"
-            echo "CREATED=$(date '+%Y-%m-%d %H:%M:%S')"
+            echo "CREATED='$(date '+%Y-%m-%d %H:%M:%S')'"
             echo "LOG=$logfile"
         } > "$crdir/meta.env"
         if [[ $rm_flag -eq 1 ]]; then
@@ -982,19 +1066,19 @@ do_scrub_run() {
         return 0
     fi
     log "以 chroot 執行(rootfs:$rootfs):${cmd[*]}"
-    chroot "$rootfs" "${exec_cmd[@]}"
+    env "${child_env[@]}" chroot "$rootfs" "${exec_cmd[@]}"
     rc=$?
+    rm -rf "$dir"
     if [[ $rm_flag -eq 1 ]]; then
-        rm -rf "$rootfs"
         log "--rm 已清理 rootfs"
     else
-        log "rootfs 保留於 $rootfs(重跑同映像更快;--rm 可自動清理)"
+        log "已清理 rootfs:$dir(每次 run 獨立解包,不快取)"
     fi
     return $rc
 }
 
 # ── chroot 容器管理兼容層(docker ps/stop/rm/logs 對應)──
-# 容器記錄:$DSND_CHROOT_ROOT/containers/<name>/{meta.env,}
+# 容器記錄:$DSND_CHROOT_ROOT/containers/<name>/meta.env;rootfs 在同層 runs/<name>
 _dsnd_cr_meta() { # <name> — 輸出 meta 檔路徑
     local base="${DSND_CHROOT_ROOT:-/var/lib/dsnd-chroot}"
     echo "$base/containers/$1/meta.env"
@@ -1063,8 +1147,8 @@ dsnd_cr_rm() { # <name>
         sleep 1
         kill -KILL "$pid" 2>/dev/null || true
     fi
-    rm -rf "$crdir"
-    log "容器 $name 已刪除(rootfs 映像快取不受影響)"
+    rm -rf "$crdir" "$base/runs/$name"
+    log "容器 $name 已刪除(含其 rootfs;映像庫不受影響)"
     return 0
 }
 
@@ -1079,6 +1163,245 @@ dsnd_cr_logs() { # <name> [lines]
     [[ -n "$logfile" && -f "$logfile" ]] || die "容器 $1 無日誌檔($logfile)"
     local n="${2:-50}"
     tail -n "$n" -- "$logfile"
+    return 0
+}
+
+# ── 無掛載模式(mountless):skopeo + umoci + chroot,繞過 dockerd 層存儲 ──
+# 適用於無 CAP_SYS_ADMIN 且無 user namespace 的容器:graphdriver(chrootarchive unshare)與
+# containerd snapshotter(bind 臨時掛載)解層皆 EPERM,pull/load/run 必死。
+# 映像庫:$DSND_MOUNTLESS_ROOT/images/<ref>(OCI layout)+ refs/<ref>(已安裝清單)
+_dsnd_ml_root() { echo "${DSND_MOUNTLESS_ROOT:-/var/lib/dsnd-images}"; }
+
+dsnd_ml_imgdir() { # <ref> — 映像在庫內的 OCI layout 目錄
+    echo "$(_dsnd_ml_root)/images/$(_dsnd_img_safe "$(_dsnd_ref_norm "$1")")"
+}
+
+_dsnd_ml_has() { # <ref> — 庫內是否有此映像(refs 有記錄才算)
+    [[ -f "$(_dsnd_ml_root)/refs/$(_dsnd_img_safe "$(_dsnd_ref_norm "$1")")" ]]
+}
+
+# 部署無掛載模式(DSND_INSTALL_MOUNTLESS=1 強制):裝 skopeo/umoci + docker 包裝;
+# 失敗僅 warn 並回傳非零(增益功能,不得讓 install 失敗)
+install_mountless_tools() {
+    if [[ "${DSND_INSTALL_MOUNTLESS:-0}" != "1" ]] && ! mountless_needed; then
+        return 0
+    fi
+    local -a missing=()
+    command -v "${DSND_SKOPEO_BIN:-skopeo}" >/dev/null 2>&1 || missing+=(skopeo)
+    command -v "${DSND_UMOCI_BIN:-umoci}" >/dev/null 2>&1 || missing+=(umoci)
+    if (( ${#missing[@]} > 0 )); then
+        log "安裝無掛載模式工具:${missing[*]}"
+        dsnd_pkg_install "${missing[@]}" || true
+    fi
+    if ! command -v "${DSND_SKOPEO_BIN:-skopeo}" >/dev/null 2>&1 \
+        || ! command -v "${DSND_UMOCI_BIN:-umoci}" >/dev/null 2>&1; then
+        warn "skopeo/umoci 安裝失敗,無掛載模式未部署(此環境 docker pull/run 仍不可用)"
+        return 1
+    fi
+    local bindir="${DSND_BIN_DIR:-/usr/local/bin}"
+    mkdir -p "$bindir"
+    _dsnd_write_docker_wrapper "$bindir" "無掛載映像庫 skopeo+umoci" pull \
+        'command -v skopeo >/dev/null 2>&1 && command -v umoci >/dev/null 2>&1' '|images|rmi'
+    DSND_MOUNTLESS_ACTIVE=1
+    log "docker 包裝已部署:$bindir/docker(pull/images/rmi/run/ps/rm/stop/logs 轉發無掛載模式)"
+    log "注意:無掛載模式不支援 docker compose/端口映射;docker pull 後以 docker run 啟動"
+}
+
+dsnd_ml_pull() { # <image>[:tag] — skopeo 下載到無掛載映像庫(不經 dockerd)
+    [[ $# -ge 1 && -n "$1" ]] || die "用法:docker-nosystemd pull <image>[:tag]"
+    local ref arch
+    ref="$(_dsnd_ref_norm "$1")"
+    arch="$(_dsnd_goarch)"
+    local skopeobin="${DSND_SKOPEO_BIN:-skopeo}"
+    if ! command -v "$skopeobin" >/dev/null 2>&1 || ! command -v "${DSND_UMOCI_BIN:-umoci}" >/dev/null 2>&1; then
+        die "skopeo/umoci 不可用;請重新執行 docker-nosystemd install(或手動安裝 skopeo umoci)"
+    fi
+    local dir tmp
+    dir="$(dsnd_ml_imgdir "$ref")"
+    tmp="$dir.tmp"
+    mkdir -p "$(_dsnd_ml_root)/images"
+    rm -rf "$tmp"
+    log "下載映像到無掛載映像庫(不經 dockerd):$ref"
+    # 僅取本機平台(否則多架構 manifest 會整份下載);先落 .tmp,成功才取代舊映像
+    if ! "$skopeobin" copy --override-arch "$arch" --override-os linux \
+        "docker://$ref" "oci:$tmp:img"; then
+        rm -rf "$tmp"
+        die "skopeo 下載失敗:$ref(庫內舊映像未更動)"
+    fi
+    rm -rf "$dir"
+    mv "$tmp" "$dir"
+    mkdir -p "$(_dsnd_ml_root)/refs"
+    printf '%s\n' "$ref" > "$(_dsnd_ml_root)/refs/$(_dsnd_img_safe "$ref")"
+    log "完成:$ref 已存入 $dir(docker run 時以 umoci 解包 + chroot 執行)"
+}
+
+dsnd_ml_images() { # 列出無掛載映像庫
+    local refs_dir f safe
+    refs_dir="$(_dsnd_ml_root)/refs"
+    printf '%-48s %s\n' "REF" "SIZE"
+    [[ -d "$refs_dir" ]] || return 0
+    for f in "$refs_dir"/*; do
+        [[ -e "$f" ]] || continue
+        safe="$(basename "$f")"
+        printf '%-48s %s\n' "$(cat "$f" 2>/dev/null)" \
+            "$(du -sh "$(_dsnd_ml_root)/images/$safe" 2>/dev/null | cut -f1)"
+    done
+    return 0
+}
+
+dsnd_ml_rmi() { # <image>[:tag] — 自無掛載映像庫刪除
+    [[ $# -ge 1 && -n "$1" ]] || die "用法:docker-nosystemd rmi <image>[:tag]"
+    local ref safe
+    ref="$(_dsnd_ref_norm "$1")"
+    safe="$(_dsnd_img_safe "$ref")"
+    [[ -f "$(_dsnd_ml_root)/refs/$safe" ]] || die "找不到映像:$ref(以 docker-nosystemd images 查看)"
+    rm -rf "$(_dsnd_ml_root)/images/$safe" "$(_dsnd_ml_root)/refs/$safe"
+    log "映像 $ref 已刪除(已解出的容器 rootfs 不受影響,以 docker rm 清理)"
+}
+
+# 自 <text>(已去掉最外層的 [ 或 {)掃描到配對的關閉符(同類括號計深度、略過字串內者),輸出中間內容。
+_dsnd_json_until_close() { # <text> <close> <open>
+    local rest="$1" depth=1 out="" ch quoted=0
+    while [[ -n "$rest" ]]; do
+        ch="${rest:0:1}"
+        rest="${rest:1}"
+        if [[ $quoted -eq 1 ]]; then
+            case "$ch" in
+                \\) out+="$ch${rest:0:1}"; rest="${rest:1}" ;;
+                \") out+="$ch"; quoted=0 ;;
+                *) out+="$ch" ;;
+            esac
+            continue
+        fi
+        case "$ch" in
+            "$2") depth=$((depth - 1)); [[ $depth -eq 0 ]] && break ;;
+            "$3") depth=$((depth + 1)) ;;
+            \") quoted=1 ;;
+        esac
+        out+="$ch"
+    done
+    printf '%s\n' "$out"
+}
+
+# 從 JSON(單行或多行縮排)取 <key> 的值:陣列 → [ ... ]、物件 → { ... }(皆至配對的關閉符);
+# 字串 → 去引號並解跳脫;null/缺鍵 → null。鍵須後接冒號(字串值內的同名文字不算)。
+_dsnd_json_field() { # <json> <key>
+    local j s rest="" out="" ch needle
+    j="${1//$'\n'/ }"
+    needle="\"$2\""
+    s="$j"
+    while [[ "$s" == *"$needle"* ]]; do
+        s="${s#*"$needle"}"
+        rest="${s#"${s%%[![:space:]]*}"}"
+        [[ "$rest" == ":"* ]] && break
+        s="$rest"
+    done
+    [[ "$rest" == ":"* ]] || { echo null; return 0; }
+    s="${rest#:}"
+    s="${s#"${s%%[![:space:]]*}"}"
+    case "$s" in
+        \[*) printf '[%s]\n' "$(_dsnd_json_until_close "${s#\[}" ] '[')" ;;
+        \{*) printf '{%s}\n' "$(_dsnd_json_until_close "${s#\{}" '}' '{')" ;;
+        null*) echo null ;;
+        \"*)
+            rest="${s#\"}"
+            out=""
+            while [[ -n "$rest" && "${rest:0:1}" != '"' ]]; do
+                ch="${rest:0:1}"
+                rest="${rest:1}"
+                if [[ "$ch" == \\ && -n "$rest" ]]; then
+                    ch="${rest:0:1}"
+                    rest="${rest:1}"
+                fi
+                out+="$ch"
+            done
+            printf '%s\n' "$out" ;;
+        *) printf '%s\n' "${s%%[,]*}" ;;
+    esac
+}
+
+# 自 OCI layout 取映像 config blob 的頂層 "config" 物件:index.json → manifest blob → config blob。
+# 不用 skopeo inspect:其輸出不含 Cmd / Entrypoint / WorkingDir。
+_dsnd_oci_config() { # <imgdir>
+    local dir="$1" digest
+    digest="$(grep -oE 'sha256:[0-9a-f]{64}' "$dir/index.json" 2>/dev/null | head -n 1 || true)"
+    [[ -n "$digest" ]] || return 1
+    digest="$(sed -n '/"config"/,$p' "$dir/blobs/sha256/${digest#sha256:}" 2>/dev/null | grep -oE 'sha256:[0-9a-f]{64}' | head -n 1 || true)"
+    [[ -n "$digest" ]] || return 1
+    _dsnd_json_field "$(cat "$dir/blobs/sha256/${digest#sha256:}" 2>/dev/null)" config
+}
+
+# 載入映像 config 到呼叫端的陣列/變數(nameref):ENTRYPOINT / CMD / ENV / WORKDIR。
+# 無掛載映像庫有該映像 → 直接讀 OCI layout 的 config blob;否則 docker image inspect .Config。
+_dsnd_load_image_config() { # <image> <ep_arr> <cmd_arr> <env_arr> <wd_var>
+    local image="$1" cfg field
+    local -n _ep="$2" _cmd="$3" _env="$4" _wd="$5"
+    if _dsnd_ml_has "$image"; then
+        cfg="$(_dsnd_oci_config "$(dsnd_ml_imgdir "$image")" || true)"
+    else
+        cfg="$("${DSND_DOCKER_BIN:-docker}" image inspect --format '{{json .Config}}' "$image" 2>/dev/null || true)"
+    fi
+    local -a _arr=()
+    field="$(_dsnd_json_field "$cfg" Entrypoint)"
+    mapfile -t _arr < <(_dsnd_json_arr_to_args "$field")
+    _ep=("${_arr[@]}")
+    field="$(_dsnd_json_field "$cfg" Cmd)"
+    mapfile -t _arr < <(_dsnd_json_arr_to_args "$field")
+    _cmd=("${_arr[@]}")
+    field="$(_dsnd_json_field "$cfg" Env)"
+    mapfile -t _arr < <(_dsnd_json_arr_to_args "$field")
+    _env=("${_arr[@]}")
+    _wd="$(_dsnd_json_field "$cfg" WorkingDir)"
+    [[ "$_wd" != "null" ]] || _wd=""
+    return 0
+}
+
+# 把映像解成可 chroot 的 rootfs;stdout 輸出 rootfs 路徑,失敗回傳非零(目錄已清)。
+# 庫內有映像 → umoci unpack(rootfs 在 <dir>/rootfs);否則 docker create → export。
+_dsnd_materialize() { # <image> <dir>
+    local image="$1" dir="$2" cid
+    rm -rf "$dir"
+    mkdir -p "$(dirname "$dir")"
+    if _dsnd_ml_has "$image"; then
+        if ! "${DSND_UMOCI_BIN:-umoci}" unpack --image "$(dsnd_ml_imgdir "$image"):img" "$dir" >/dev/null; then
+            rm -rf "$dir"
+            return 1
+        fi
+        echo "$dir/rootfs"
+        return 0
+    fi
+    mkdir -p "$dir"
+    cid="$(docker create "$image" 2>/dev/null)" || { rm -rf "$dir"; return 1; }
+    if ! docker export "$cid" | tar -x -C "$dir"; then
+        docker rm "$cid" >/dev/null 2>&1 || true
+        rm -rf "$dir"
+        return 1
+    fi
+    docker rm "$cid" >/dev/null 2>&1 || true
+    echo "$dir"
+}
+
+# 路徑已存在(含懸空符號連結)即不補:-e 對懸空符號連結為假(如 Alpine 的 /etc/mtab -> /proc/mounts,
+# chroot 內無 /proc),需再檢查 -L
+_dsnd_present() { [[ -e "$1" || -L "$1" ]]; }
+
+# 補 chroot 執行期檔案(docker create 會注入、映像層裡不一定有):resolv.conf(複製宿主保 DNS)、
+# hosts / hostname / mtab / dev(pts、shm、基本設備節);已存在者不覆蓋(resolv.conf 除外:docker 一律覆蓋)。
+_dsnd_inject_runtime_files() { # <rootfs>
+    local r="$1" src="${DSND_RESOLV_CONF:-/etc/resolv.conf}" dev
+    mkdir -p "$r/etc" "$r/dev/pts" "$r/dev/shm"
+    if [[ -f "$src" ]]; then
+        rm -f "$r/etc/resolv.conf"
+        cp "$src" "$r/etc/resolv.conf"
+    fi
+    _dsnd_present "$r/etc/hosts" || printf '127.0.0.1\tlocalhost\n::1\tlocalhost\n' > "$r/etc/hosts"
+    _dsnd_present "$r/etc/hostname" || { hostname > "$r/etc/hostname" 2>/dev/null || echo localhost > "$r/etc/hostname"; }
+    _dsnd_present "$r/etc/mtab" || ln -s /proc/mounts "$r/etc/mtab"
+    for dev in "null c 1 3" "zero c 1 5" "random c 1 8" "urandom c 1 9" "tty c 5 0"; do
+        # 無 CAP_MKNOD 時靜默跳過
+        # shellcheck disable=SC2086
+        _dsnd_present "$r/dev/${dev%% *}" || mknod -m 666 "$r/dev/${dev%% *}" ${dev#* } 2>/dev/null || true
+    done
     return 0
 }
 
@@ -1127,9 +1450,13 @@ provision_with_fallback() {
                         log "dockerd 以 user namespace 單映射模式運行:映像層註冊的 unshare 將放行,但 tar 內映射外 gid 檔案(如 /etc/shadow,gid 42)chown 仍會 EINVAL(範圍映射不可用:${_DSND_RANGE_FAIL_REASON:-原因未知})"
                         warn "docker pull 可能部分失敗(lchown: invalid argument);宿主以特權模式運行容器可徹底解決"
                     fi
+                elif [[ "${DSND_MOUNTLESS_ACTIVE:-0}" == "1" ]]; then
+                    log "無掛載模式已啟用:docker pull/run/images/rmi 由包裝轉為 skopeo + umoci + chroot(不經 dockerd 層存儲);不支援 compose/端口映射"
+                    warn "此容器缺少 CAP_SYS_ADMIN 且無 user namespace:dockerd 原生 pull/load/run 在任何存儲驅動下都會失敗(failed to register layer: unshare: operation not permitted)"
+                    warn "需要完整 Docker(含 compose)時,宿主須以特權模式運行容器:docker run --privileged,或 --cap-add SYS_ADMIN --security-opt seccomp=unconfined"
                 else
-                    warn "unshare(CLONE_NEWNS)不可用:dockerd 已啟動,但拉取/載入映像會失敗"
-                    warn "(failed to register layer: unshare: operation not permitted)。此容器缺少 CAP_SYS_ADMIN,需要宿主以特權模式運行容器才能完整使用 Docker"
+                    warn "unshare(CLONE_NEWNS)不可用:dockerd 已啟動,但拉取/載入/執行映像都會失敗(任何存儲驅動皆同:failed to register layer: unshare: operation not permitted)"
+                    warn "此容器缺少 CAP_SYS_ADMIN;宿主以特權模式運行容器(docker run --privileged,或 --cap-add SYS_ADMIN --security-opt seccomp=unconfined)才能完整使用 Docker,或重新執行 install 部署無掛載模式"
                 fi
             fi
             return 0
@@ -1196,6 +1523,9 @@ do_install() {
         export DSND_PROXY_PORT="${DSND_PROXY_PORT:-5200}"
         proxy_start || true
     fi
+    # 無 CAP_SYS_ADMIN 且無 user namespace(dockerd 層存儲必死)的環境:部署無掛載
+    # 模式(skopeo + umoci + chroot)。包裝後寫 → 覆蓋 scrub 包裝,pull 走可用的路線
+    install_mountless_tools || true
     provision_with_fallback
     inject_autostart
     print_summary "$distro" "rc.local+profile.d"
@@ -1214,10 +1544,12 @@ print_summary() { # distro autostart_method
     printf '  daemon 狀態: %s\n' "$(is_running && echo '運行中' || echo '未運行')"
     printf '  網路模式   : %s\n' "${DSND_NET_MODE_RESULT:-N/A}"
     printf '  存儲驅動   : %s\n' "${DSND_STORAGE_RESULT:-N/A}"
+    [[ "${DSND_MOUNTLESS_ACTIVE:-0}" == "1" ]] && printf '  執行模式   : %s\n' "無掛載(skopeo+umoci+chroot;不支援 compose/端口映射)"
     printf '  自啟配置   : %s\n' "$method"
     printf '  配置檔     : %s\n' "${DSND_CONF_FILE:-/etc/docker/daemon.json}"
     printf '  日誌       : %s\n' "${DSND_LOG_FILE:-/var/log/docker-nosystemd.log}"
     printf '════════════════════════════\n'
+    return 0
 }
 
 # ═════════════════════ 診斷 ═════════════════════
@@ -1300,6 +1632,17 @@ else
     _proxy_desc="未部署(非單映射無需)"
 fi
 printf 'scrub proxy    : %s\n' "$_proxy_desc"
+    local _ml_desc
+    if command -v "${DSND_SKOPEO_BIN:-skopeo}" >/dev/null 2>&1 \
+        && command -v "${DSND_UMOCI_BIN:-umoci}" >/dev/null 2>&1 \
+        && [[ -x "${DSND_BIN_DIR:-/usr/local/bin}/docker" ]]; then
+        _ml_desc="已部署(skopeo + umoci;docker pull/run/images/rmi 已轉發 skopeo+umoci+chroot)"
+    elif mountless_needed; then
+        _ml_desc="未部署(此環境 dockerd 無法註冊映像層;重新執行 install 可自動部署)"
+    else
+        _ml_desc="不適用(dockerd 可直接管理映像)"
+    fi
+    printf '無掛載模式     : %s\n' "$_ml_desc"
     printf 'Seccomp       : %s\n' "$sec_desc"
     printf 'CapEff        : %s\n' "$cap_desc"
     printf 'daemon 狀態   : %s\n' "$(is_running && echo "運行中(PID $(cat "${DSND_PID_FILE:-/var/run/docker-nosystemd.pid}"))" || echo '未運行')"
@@ -1325,11 +1668,18 @@ docker-nosystemd — 無 systemd 環境的 Docker 安裝與管理
   restart    重啟 dockerd(需 root)
    scrub-pull <image>[:tag]
               下載映像 → 層 uid/gid 歸零重簽 → docker load(單映射環境的一鍵拉取)
-   run [--rm] <image> <cmd> [args...]
-              docker create → export 解出 → chroot 執行(「窮人容器」,需 root;
-              適用連 OCI runtime 都被沙箱焊死的環境;無 ns/cgroup/proc 隔離)
-              支援 docker run 選項:-d/-e/--name/-v(快照)/-w/--entrypoint/--rm;
-              -d 容器可由 ps/stop/rm/logs 管理
+    pull <image>[:tag]
+               無掛載模式:skopeo 下載到本機映像庫(不經 dockerd,需 root);
+               docker run 時以 umoci 解包 + chroot 執行
+    images     列出無掛載映像庫內的映像
+    rmi <image>[:tag]
+               自無掛載映像庫刪除映像
+    run [--rm] <image> <cmd> [args...]
+               docker create → export 解出(或無掛載映像庫 umoci 解包)→ chroot 執行
+               (「窮人容器」,需 root;適用連 OCI runtime 都被沙箱焊死的環境;
+               無 ns/cgroup/proc 隔離)
+               支援 docker run 選項:-d/-e/--name/-v(快照)/-w/--entrypoint/--rm;
+               -d 容器可由 ps/stop/rm/logs 管理
    ps         列出 chroot 容器(-d 啟動的)
    rm <name>  刪除 chroot 容器(自動停止其進程)
    stop <name> 停止 chroot 容器(無參 = 停 dockerd,原行為)
@@ -1352,6 +1702,9 @@ docker-nosystemd — 無 systemd 環境的 Docker 安裝與管理
   DSND_PROXY_PORT=<port>                     scrub proxy 埠(默認 5200;單映射環境
                                               install 自動設定並注入 registry-mirrors)
   DSND_PROXY_PID_FILE / DSND_PROXY_LOG_FILE  proxy pidfile / 日誌路徑覆蓋
+  DSND_INSTALL_MOUNTLESS=1                   強制部署無掛載模式(skopeo+umoci+chroot;默認僅
+                                               「無 CAP_SYS_ADMIN 且無 user namespace」環境自動部署)
+  DSND_MOUNTLESS_ROOT=<dir>                  無掛載映像庫根目錄(默認 /var/lib/dsnd-images)
 EOF
     return 0
 }
@@ -1406,6 +1759,19 @@ main() {
         scrub-pull)
             shift
             do_scrub_pull "$@"
+            ;;
+        pull)
+            require_root || return 1
+            shift
+            dsnd_ml_pull "$@"
+            ;;
+        images)
+            dsnd_ml_images
+            ;;
+        rmi)
+            require_root || return 1
+            shift
+            dsnd_ml_rmi "$@"
             ;;
         run)
             require_root || return 1

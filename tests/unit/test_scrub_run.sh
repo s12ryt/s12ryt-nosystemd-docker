@@ -33,6 +33,13 @@ _setup_run_stubs() {
             *) return 0 ;;
         esac
     }
+    env() { # 模擬 env NAME=VALUE… cmd:匯出後執行(函數 stub 才看得到)
+        while [[ $# -gt 0 && "$1" == *=* ]]; do
+            export "$1"
+            shift
+        done
+        "$@"
+    }
     chroot() {
         echo "chroot $*" >> "$T/chroot.calls"
         return 0
@@ -59,22 +66,22 @@ test_scrub_run_rm_cleans_rootfs() {
     do_scrub_run --rm busybox:latest echo hi >/dev/null 2>&1
     # --rm:執行後 rootfs 目錄應被刪除(目錄樹內容清空)
     local n
-    n="$(find "$T/chroots2" -mindepth 1 2>/dev/null | wc -l)"
+    n="$(find "$T/chroots2" -mindepth 2 2>/dev/null | wc -l)"
     assert_eq "--rm 應清空 rootfs 目錄" "0" "$n"
     assert_contains "應清理 docker 容器" "rm fake-cid-123" "$(cat "$T/docker.calls")"
     unset DSND_CHROOT_ROOT
     _clear_overrides
 }
 
-test_scrub_run_keeps_rootfs_without_rm() {
+test_scrub_run_foreground_always_cleans() {
     _clear_overrides
     _setup_run_stubs
     export DSND_CHROOT_ROOT="$T/chroots3"
     do_scrub_run busybox:latest echo hi >/dev/null 2>&1
-    # 無 --rm:rootfs 內容應保留(fake-tar-content 解開後目錄非空)
+    # 無 --rm:前台每次 run 獨立解包、跑完即清(不保留 per-image rootfs:並行容器會互相覆蓋)
     local n
-    n="$(find "$T/chroots3" -mindepth 1 2>/dev/null | wc -l)"
-    if [[ "$n" -gt 0 ]]; then _t_pass "無 --rm 應保留 rootfs"; else _t_fail "無 --rm 應保留 rootfs(實際為空)"; fi
+    n="$(find "$T/chroots3" -mindepth 2 2>/dev/null | wc -l)"
+    assert_eq "無 --rm 前台跑完也應清空 runs/" "0" "$n"
     unset DSND_CHROOT_ROOT
     _clear_overrides
 }
@@ -105,9 +112,15 @@ test_scrub_run_volume_option() {
     _setup_run_stubs
     mkdir -p "$T/hostdata"
     echo snapshot-content > "$T/hostdata/file.txt"
+    chroot() {
+        # -v 快照須在 chroot 當下已就位(前台跑完 rootfs 即清,只能執行期驗證)
+        [[ -f "$1/data/file.txt" ]] && echo "vol-ok" >> "$T/chroot.calls"
+        echo "chroot $*" >> "$T/chroot.calls"
+        return 0
+    }
     export DSND_CHROOT_ROOT="$T/chroots-vol"
     do_scrub_run -v "$T/hostdata:/data" busybox:latest cat /data/file.txt >/dev/null 2>&1
-    assert_file_exists "-v 應快照複製 host 檔案到 rootfs" "$T/chroots-vol/busybox_latest/data/file.txt"
+    assert_contains "-v 應快照複製 host 檔案到 rootfs" "vol-ok" "$(cat "$T/chroot.calls")"
     unset DSND_CHROOT_ROOT
     _clear_overrides
 }
@@ -171,12 +184,18 @@ test_scrub_run_defaults_to_image_cmd() {
                 ;;
             image)
                 case "$*" in
-                    *Entrypoint*) echo '["/app/server","--mode"]' ;;
-                    *Cmd*) echo '["serve"]' ;;
+                    *.Config*) echo '{"Entrypoint":["/app/server","--mode"],"Cmd":["serve"]}' ;;
                 esac
                 ;;
             *) return 0 ;;
         esac
+    }
+    env() { # 模擬 env NAME=VALUE… cmd:匯出後執行(函數 stub 才看得到)
+        while [[ $# -gt 0 && "$1" == *=* ]]; do
+            export "$1"
+            shift
+        done
+        "$@"
     }
     chroot() {
         echo "chroot $*" >> "$T/chroot.calls"
@@ -209,6 +228,39 @@ EOF
     _clear_overrides
 }
 
+# 同一映像的多個 -d 容器各有獨立 rootfs(runs/<容器名>);rm 只清該容器
+test_scrub_run_detached_isolated_dirs() {
+    _clear_overrides
+    _setup_run_stubs
+    export DSND_CHROOT_ROOT="$T/chroots-iso" DSND_CHROOT_LOG="$T/iso.log"
+    do_scrub_run -d --name c1 busybox:latest true >/dev/null 2>&1
+    do_scrub_run -d --name c2 busybox:latest true >/dev/null 2>&1
+    assert_ok "c1 應有獨立 rootfs" test -e "$T/chroots-iso/runs/c1/stub.txt"
+    assert_ok "c2 應有獨立 rootfs" test -e "$T/chroots-iso/runs/c2/stub.txt"
+    local out
+    out="$(dsnd_cr_ps)"
+    assert_contains "ps 應列出 c1" "c1" "$out"
+    assert_contains "ps 應顯示 CREATED 日期(meta.env 值含空格須加引號)" "$(date +%Y-%m-%d)" "$out"
+    dsnd_cr_rm c1 >/dev/null 2>&1
+    assert_fails "rm 應連同 c1 的 rootfs 清掉" test -e "$T/chroots-iso/runs/c1"
+    assert_ok "rm c1 不應影響 c2 的 rootfs" test -e "$T/chroots-iso/runs/c2/stub.txt"
+    unset DSND_CHROOT_ROOT DSND_CHROOT_LOG
+    _clear_overrides
+}
+
+test_scrub_run_detach_rejects_duplicate_name() {
+    _clear_overrides
+    _setup_run_stubs
+    export DSND_CHROOT_ROOT="$T/chroots-dup" DSND_CHROOT_LOG="$T/dup.log"
+    do_scrub_run -d --name dup busybox:latest true >/dev/null 2>&1
+    local out rc=0
+    out="$( (do_scrub_run -d --name dup busybox:latest true) 2>&1 )" || rc=$?
+    assert_eq "同名 -d 容器應非零退出" 1 "$rc"
+    assert_contains "應提示容器名衝突" "已存在" "$out"
+    unset DSND_CHROOT_ROOT DSND_CHROOT_LOG
+    _clear_overrides
+}
+
 # do_install 的 systemd 分支只看 systemctl 退出碼 — K8s pod 常見 /run/systemd
 # 殘留 + apt postinst 建 symlink,使 enable 靜默成功但 daemon 從未運行。
 # 修復後 systemd 路徑還需 wait_daemon_ready 通過,否則 fallback 手動模式。
@@ -230,6 +282,7 @@ test_install_falls_back_when_systemd_dead() {
     wait_daemon_ready() { return 1; }  # daemon 實際沒起來
     install_scrub_tools() { return 0; }
     scrub_needed() { return 1; }
+    install_mountless_tools() { return 0; }
     proxy_start() { return 0; }
     provision_with_fallback() { touch "$T2/provisioned"; return 0; }
     inject_autostart() { return 0; }
