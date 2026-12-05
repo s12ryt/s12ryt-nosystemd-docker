@@ -26,12 +26,12 @@
 #   scrub proxy(proxy_start / proxy_stop) L710-754
 #   共用工具(dsnd_pkg_install / _dsnd_goarch / _dsnd_ref_norm / _dsnd_img_safe / _dsnd_tpl_fill) L757-848
 #   映像清洗(install_scrub_tools / do_scrub_pull / _dsnd_json_arr_to_args) L855-953
-#   容器執行核心(docker run 相容)(_dsnd_run_parse / _dsnd_run_prepare / dsnd_cmd_run / dsnd_cmd_ps / dsnd_cmd_exec) L963-2357
-#   docker 指令接管與無掛載映像庫(_dsnd_docker_takeover / dsnd_ml_pull / dsnd_cmd_images / dsnd_cmd_rmi) L2353-2922
-#   JSON 與映像工具(_dsnd_json_field / _dsnd_oci_config / _dsnd_load_image_config / _dsnd_materialize) L2901-3068
-#   執行期檔案 / 卷 / system / compose / 總分派(dsnd_docker_volume / dsnd_compose / dsnd_docker) L3040-3677
-#   安裝編排(provision_with_fallback / do_install) L3680-3803
-#   摘要 / 診斷 / 用法 / 入口(print_summary / do_doctor / usage / main) L3805-4090
+#   容器執行核心(docker run 相容)(_dsnd_run_parse / _dsnd_run_prepare / dsnd_cmd_run / dsnd_cmd_ps / dsnd_cmd_exec) L963-2367
+#   docker 指令接管與無掛載映像庫(_dsnd_docker_takeover / dsnd_ml_pull / dsnd_cmd_images / dsnd_cmd_rmi) L2363-2932
+#   JSON 與映像工具(_dsnd_json_field / _dsnd_oci_config / _dsnd_load_image_config / _dsnd_materialize) L2911-3078
+#   執行期檔案 / 卷 / system / compose / 總分派(dsnd_docker_volume / dsnd_compose / dsnd_docker) L3050-3687
+#   安裝編排(provision_with_fallback / do_install) L3690-3813
+#   摘要 / 診斷 / 用法 / 入口(print_summary / do_doctor / usage / main) L3815-4100
 #
 # 用法:
 #   sudo ./docker-nosystemd.sh install          # 一鍵安裝 + 配置 + 啟動
@@ -1205,7 +1205,17 @@ _dsnd_proot_ok() { command -v proot >/dev/null 2>&1 && proot -r / /bin/true >/de
 
 _dsnd_proot_koe() { proot -r / --kill-on-exit /bin/true >/dev/null 2>&1; } # proot 5.1 以前無此選項
 
-_dsnd_chroot_ok() { chroot / /bin/sh -c : >/dev/null 2>&1; } # 受限容器常缺 CAP_SYS_CHROOT
+_dsnd_chroot_probe_dir() { mktemp -d 2>/dev/null; } # 可覆寫以便測試
+_dsnd_chroot_ok() { # 受限容器常缺 CAP_SYS_CHROOT;chroot / 可能被當無操作而假成功,必須用真實子目錄探測
+    local d out
+    command -v chroot >/dev/null 2>&1 || return 1
+    d="$(_dsnd_chroot_probe_dir)" || return 1
+    [[ -n "$d" ]] || return 1
+    out="$(LC_ALL=C chroot "$d" /bin/true 2>&1)"
+    rmdir "$d" 2>/dev/null
+    case "$out" in *ermitted*|*"annot chroot"*|*"hange root"*) return 1 ;; esac
+    return 0
+}
 
 _dsnd_executor_pick() { # 輸出 proot|chroot|none(DSND_EXECUTOR=proot|chroot|auto;auto 實測 proot → chroot)
     local ex="${DSND_EXECUTOR:-auto}"
@@ -3815,7 +3825,7 @@ print_summary() { # distro autostart_method
     printf '  daemon 狀態: %s\n' "$(is_running && echo '運行中' || echo '未運行')"
     printf '  網路模式   : %s\n' "${DSND_NET_MODE_RESULT:-N/A}"
     printf '  存儲驅動   : %s\n' "${DSND_STORAGE_RESULT:-N/A}"
-    [[ "${DSND_MOUNTLESS_ACTIVE:-0}" == "1" ]] && printf '  執行模式   : %s\n' "無掛載(skopeo+umoci+chroot;不支援 compose/端口映射)"
+    [[ "${DSND_MOUNTLESS_ACTIVE:-0}" == "1" ]] && printf '  執行模式   : %s\n' "無掛載(skopeo+umoci;執行器=$(unset DSND_EXECUTOR; _dsnd_executor_pick);不支援端口映射)"
     printf '  自啟配置   : %s\n' "$method"
     printf '  配置檔     : %s\n' "${DSND_CONF_FILE:-/etc/docker/daemon.json}"
     printf '  日誌       : %s\n' "${DSND_LOG_FILE:-/var/log/docker-nosystemd.log}"

@@ -233,6 +233,34 @@ test_human_kb_robust() {
     assert_not_contains "空字串不得出現算術錯誤" "syntax error" "$(_dsnd_human_kb "" 2>&1)"
 }
 
+test_chroot_ok_rejects_fake_root() {
+    _clear_overrides
+    _cp_setup
+    local fake="$T/ch-bin" rc out
+    unset -f chroot # _cp_setup 以 shell 函數覆寫 chroot,會蓋掉 PATH 上的探測 stub
+    mkdir -p "$fake"
+    cat >"$fake/chroot" <<'CHSTUB'
+#!/bin/sh
+[ "$1" = "/" ] && exit 0
+echo "chroot: cannot chroot to '$1': Operation not permitted (os error 1)" >&2
+exit 1
+CHSTUB
+    chmod +x "$fake/chroot"
+    rc=0; ( export PATH="$fake:$PATH"; _dsnd_chroot_ok ) || rc=$?
+    assert_eq "chroot / 假成功不得判為可用" 1 "$rc"
+    out="$( export PATH="$fake:$PATH" DSND_EXECUTOR=auto; _dsnd_proot_ok() { return 1; }; _dsnd_executor_pick )"
+    assert_eq "chroot 假成功且 proot 不可用時應回 none" none "$out"
+    cat >"$fake/chroot" <<'CHSTUB2'
+#!/bin/sh
+echo "chroot: failed to run command '/bin/true': No such file or directory" >&2
+exit 127
+CHSTUB2
+    chmod +x "$fake/chroot"
+    rc=0; ( export PATH="$fake:$PATH"; _dsnd_chroot_ok ) || rc=$?
+    assert_eq "僅缺執行檔應視為 chroot 可用" 0 "$rc"
+    _clear_overrides
+}
+
 test_dsnd_docker_dispatch() {
     _clear_overrides
     _cp_setup; _cp_fake_chroot
