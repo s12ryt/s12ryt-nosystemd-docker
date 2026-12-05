@@ -26,12 +26,12 @@
 #   scrub proxy(proxy_start / proxy_stop) L710-754
 #   共用工具(dsnd_pkg_install / _dsnd_goarch / _dsnd_ref_norm / _dsnd_img_safe / _dsnd_tpl_fill) L757-848
 #   映像清洗(install_scrub_tools / do_scrub_pull / _dsnd_json_arr_to_args) L855-953
-#   容器執行核心(docker run 相容)(_dsnd_run_parse / _dsnd_run_prepare / dsnd_cmd_run / dsnd_cmd_ps / dsnd_cmd_exec) L963-2367
-#   docker 指令接管與無掛載映像庫(_dsnd_docker_takeover / dsnd_ml_pull / dsnd_cmd_images / dsnd_cmd_rmi) L2363-2932
-#   JSON 與映像工具(_dsnd_json_field / _dsnd_oci_config / _dsnd_load_image_config / _dsnd_materialize) L2911-3078
-#   執行期檔案 / 卷 / system / compose / 總分派(dsnd_docker_volume / dsnd_compose / dsnd_docker) L3050-3687
-#   安裝編排(provision_with_fallback / do_install) L3690-3813
-#   摘要 / 診斷 / 用法 / 入口(print_summary / do_doctor / usage / main) L3815-4100
+#   容器執行核心(docker run 相容)(_dsnd_run_parse / _dsnd_run_prepare / dsnd_cmd_run / dsnd_cmd_ps / dsnd_cmd_exec) L963-2462
+#   docker 指令接管與無掛載映像庫(_dsnd_docker_takeover / dsnd_ml_pull / dsnd_cmd_images / dsnd_cmd_rmi) L2458-3027
+#   JSON 與映像工具(_dsnd_json_field / _dsnd_oci_config / _dsnd_load_image_config / _dsnd_materialize) L3006-3173
+#   執行期檔案 / 卷 / system / compose / 總分派(dsnd_docker_volume / dsnd_compose / dsnd_docker) L3145-3782
+#   安裝編排(provision_with_fallback / do_install) L3785-3908
+#   摘要 / 診斷 / 用法 / 入口(print_summary / do_doctor / usage / main) L3910-4196
 #
 # 用法:
 #   sudo ./docker-nosystemd.sh install          # 一鍵安裝 + 配置 + 啟動
@@ -70,7 +70,7 @@ set -u
 # DSND_INSTALL_MOUNTLESS =1 強制部署無掛載模式(默認僅「無 CAP_SYS_ADMIN 且無 userns」環境自動部署)
 # DSND_MOUNTLESS_ROOT  無掛載映像庫根目錄(默認 /var/lib/dsnd-images)
 # DSND_UMOCI_BIN       無掛載模式用 umoci 命令(默認 umoci)
-# DSND_EXECUTOR      auto|chroot|proot    無掛載容器執行器(默認 auto)
+# DSND_EXECUTOR      auto|proot|chroot|direct    無掛載容器執行器(默認 auto)
 # DSND_VOLUME_ROOT   具名卷根目錄          (默認 /var/lib/dsnd-volumes)
 # DSND_REAL_DOCKER_HOME  被接管的真實 docker CLI 目錄(默認 /usr/local/lib/docker-nosystemd)
 # DSND_RESOLV_CONF     注入容器的 resolv.conf 來源(默認 /etc/resolv.conf)
@@ -1217,14 +1217,88 @@ _dsnd_chroot_ok() { # 受限容器常缺 CAP_SYS_CHROOT;chroot / 可能被當無
     return 0
 }
 
-_dsnd_executor_pick() { # 輸出 proot|chroot|none(DSND_EXECUTOR=proot|chroot|auto;auto 實測 proot → chroot)
+_dsnd_executor_pick() { # 輸出 proot|chroot|direct(DSND_EXECUTOR=proot|chroot|direct|auto;auto 實測 proot → chroot → direct)
     local ex="${DSND_EXECUTOR:-auto}"
     if [[ "$ex" == auto ]]; then
         if _dsnd_proot_ok; then ex=proot
         elif _dsnd_chroot_ok; then ex=chroot
-        else ex=none; fi
+        else ex=direct; fi
     fi
     echo "$ex"
+}
+
+# shellcheck disable=SC2016  # 內嵌腳本於容器執行時才展開
+_DSND_DIRECT_SH='R=$1; W=$2; LD=$3; LP=$4; shift 4
+OLDPATH=${PATH:-}
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH
+if ! cd "$R$W" 2>/dev/null; then cd "$R" || exit 1; fi
+p=$1; shift
+prog=
+case "$p" in
+    */*) if [ -x "$R$p" ]; then prog=$R$p; elif [ -x "$p" ]; then prog=$p; fi ;;
+    *) for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+            if [ -x "$R$d/$p" ]; then prog=$R$d/$p; break; fi
+        done ;;
+esac
+if [ -z "$prog" ]; then echo "docker-nosystemd: 找不到可執行檔:$p" >&2; exit 127; fi
+if [ "$(head -c 2 "$prog" 2>/dev/null)" = "#!" ]; then
+    line=$(head -n 1 "$prog"); line=${line#\#!}
+    set -- $line "$prog" "$@"
+    p=$1; shift
+    if [ -x "$R$p" ]; then prog=$R$p; else prog=$p; fi
+fi
+if [ -n "$OLDPATH" ]; then PATH=$OLDPATH; export PATH; fi
+if [ -n "$LD" ]; then exec "$LD" --library-path "$LP" "$prog" "$@"; fi
+exec "$prog" "$@"'
+
+_dsnd_direct_ld() { # <rootfs> — 輸出映像內的動態載入器(找不到 return 1)
+    local r="$1" c
+    for c in lib64/ld-linux-x86-64.so.2 lib/ld-linux-x86-64.so.2 lib/ld-linux-aarch64.so.1 lib64/ld-linux-aarch64.so.1; do
+        if [[ -e "$r/$c" ]]; then printf '%s\n' "$r/$c"; return 0; fi
+    done
+    for c in "$r"/lib/ld-musl-*.so.1; do
+        if [[ -e "$c" ]]; then printf '%s\n' "$c"; return 0; fi
+    done
+    return 1
+}
+
+_dsnd_direct_libpath() { # <rootfs> — 輸出映像內的函式庫搜尋路徑(以 : 分隔)
+    local r="$1" d out=""
+    for d in lib64 usr/lib64 lib usr/lib usr/local/lib lib/x86_64-linux-gnu usr/lib/x86_64-linux-gnu; do
+        if [[ -d "$r/$d" ]]; then out="${out:+$out:}$r/$d"; fi
+    done
+    printf '%s\n' "$out"
+}
+
+_dsnd_direct_link() { # <容器內絕對路徑> <實體目標> [容器目錄] — 宿主根建 symlink(不覆蓋既有檔案)
+    local p="$1" tgt="$2" crdir="${3:-}" host="${DSND_DIRECT_ROOT:-}" link
+    link="$host$p"
+    if [[ -L "$link" ]]; then
+        if [[ "$(readlink "$link")" == "$tgt" ]]; then return 0; fi
+        warn "$p 已是其他 symlink:不覆蓋(direct 執行器可能找不到容器檔案)"
+        return 0
+    fi
+    if [[ -e "$link" ]]; then
+        warn "$p 已存在於宿主:不覆蓋(direct 執行器可能找不到容器檔案)"
+        return 0
+    fi
+    mkdir -p "$(dirname "$link")" 2>/dev/null || true
+    if ln -s "$tgt" "$link" 2>/dev/null; then
+        if [[ -n "$crdir" ]]; then mkdir -p "$crdir"; printf '%s\n' "$p" >>"$crdir/links"; fi
+        return 0
+    fi
+    warn "無法建立 $p symlink:direct 執行器可能找不到容器檔案"
+    return 0
+}
+
+_dsnd_direct_unlink() { # <容器目錄> — 移除該容器建立的宿主 symlink
+    local crdir="$1" host="${DSND_DIRECT_ROOT:-}" p
+    if [[ ! -f "$crdir/links" ]]; then return 0; fi
+    while IFS= read -r p; do
+        if [[ -L "$host$p" ]]; then rm -f "$host$p"; fi
+    done <"$crdir/links"
+    rm -f "$crdir/links"
+    return 0
 }
 
 _dsnd_no_executor_msg() { # 無可用執行器時的說明(區分未安裝 proot 與 proot 無法執行)
@@ -1253,6 +1327,20 @@ _dsnd_exec_prefix() { # <rootfs> <執行器> <uid:gid> <src dst>… — 組 EXEC
         while [[ $# -ge 2 ]]; do EXEC_CMD+=(-b "$1:$2"); shift 2; done
         EXEC_CMD+=(-w "${RUN_WD:-/}")
         if _dsnd_proot_koe; then EXEC_CMD+=(--kill-on-exit); fi
+    elif [[ "$ex" == direct ]]; then
+        local ld libs
+        ld="$(_dsnd_direct_ld "$r")" || ld=""
+        if [[ -z "$ld" ]]; then warn "映像內找不到動態載入器:假設為靜態連結程式(direct 執行器)"; fi
+        libs="$(_dsnd_direct_libpath "$r")"
+        if [[ "$uid" != 0 ]]; then
+            if command -v setpriv >/dev/null 2>&1; then
+                EXEC_CMD+=(setpriv --reuid="$uid" --regid="$gid" --clear-groups)
+            else
+                warn "找不到 setpriv:容器以 root 執行(--user 未生效)"
+            fi
+        fi
+        while [[ $# -ge 2 ]]; do _dsnd_direct_link "$2" "$1" "${RUN_CRDIR:-}"; shift 2; done
+        EXEC_CMD+=(/bin/sh -c "$_DSND_DIRECT_SH" sh "$r" "${RUN_WD:-/}" "$ld" "$libs")
     else
         if [[ "$uid" != 0 ]]; then EXEC_CMD+=(chroot "--userspec=$uid:$gid" "$r"); else EXEC_CMD+=(chroot "$r"); fi
         # shellcheck disable=SC2016  # sh -c 內的 $0/$@ 於容器內展開
@@ -1518,6 +1606,7 @@ _dsnd_cr_rootfs() { # <name> — 容器 rootfs 路徑
 _dsnd_cr_remove() { # <name> — 刪除容器記錄、rootfs 與日誌
     local base
     base="$(_dsnd_cbase)"
+    _dsnd_direct_unlink "$base/containers/$1"
     rm -rf "$base/containers/$1" "$base/runs/$1" "$base/logs/$1.log"
 }
 
@@ -1590,6 +1679,11 @@ _dsnd_cr_exec_args() { # <name> — 依 M_* 組 EXEC_CMD(執行器 + 掛載)與 
     if [[ "$ids" != 0:* && "${M_ENV[*]}" != *HOME=* ]]; then hm="$(_dsnd_user_home "${ids%%:*}" "$rootfs")"; EXEC_ENV+=("HOME=${hm:-/}"); fi
     if [[ "$M_EXECUTOR" == proot ]]; then
         _dsnd_exec_prefix "$rootfs" proot "$ids" "$crdir/hosts" /etc/hosts "$crdir/resolv.conf" /etc/resolv.conf "$crdir/hostname" /etc/hostname ${M_BINDS[@]+"${M_BINDS[@]}"}
+    elif [[ "$M_EXECUTOR" == direct ]]; then
+        RUN_CRDIR="$crdir"
+        if [[ -n "${M_WD:-}" && "$M_WD" != / ]]; then _dsnd_direct_link "$M_WD" "$rootfs$M_WD" "$crdir"; fi
+        _dsnd_exec_prefix "$rootfs" direct "$ids" ${M_BINDS[@]+"${M_BINDS[@]}"}
+        EXEC_ENV+=("LD_LIBRARY_PATH=$(_dsnd_direct_libpath "$rootfs")")
     else
         _dsnd_exec_prefix "$rootfs" chroot "$ids" ${M_BINDS[@]+"${M_BINDS[@]}"}
     fi
@@ -1642,6 +1736,7 @@ _dsnd_run_prepare() { # <docker run 原始參數…> — 拉 → 解包 → 組�
     M_IMAGE="$ref"
     M_LOG="$base/logs/$name.log"
     M_EXECUTOR="$(_dsnd_executor_pick)"
+    if [[ "$M_EXECUTOR" == direct ]]; then warn "此環境不允許 chroot/proot:改用 direct 執行器(無隔離,與宿主共用檔案系統與網路)"; fi
     if [[ "$M_EXECUTOR" == none ]]; then
         die "$(_dsnd_no_executor_msg)"
     fi
@@ -2396,8 +2491,8 @@ install_mountless_tools() {
         warn "skopeo/umoci 安裝失敗,無掛載模式未部署(此環境 docker pull/run 仍不可用)"
         return 1
     fi
-    if [[ "$(unset DSND_EXECUTOR; _dsnd_executor_pick)" == none ]]; then
-        warn "docker pull 可用,但 docker run 無法啟動容器 — $(_dsnd_no_executor_msg)"
+    if [[ "$(unset DSND_EXECUTOR; _dsnd_executor_pick)" == direct ]]; then
+        warn "此環境不允許 chroot/proot:docker run 將以 direct 執行器(無隔離)執行 — $(_dsnd_no_executor_msg)"
     fi
     local bindir="${DSND_BIN_DIR:-/usr/local/bin}"
     mkdir -p "$bindir"
@@ -3934,6 +4029,7 @@ printf 'scrub proxy    : %s\n' "$_proxy_desc"
     local _ex
     _ex="$(unset DSND_EXECUTOR; _dsnd_executor_pick)"
     if [[ "$_ex" == none ]]; then _ex="不可用:$(_dsnd_no_executor_msg)"; fi
+    if [[ "$_ex" == direct ]]; then _ex="direct(無隔離:與宿主共用檔案系統與網路)"; fi
     printf '容器執行器     : %s\n' "$_ex"
     printf 'Seccomp       : %s\n' "$sec_desc"
     printf 'CapEff        : %s\n' "$cap_desc"
@@ -3998,7 +4094,7 @@ docker-nosystemd — 無 systemd 環境的 Docker 安裝與管理
   DSND_INSTALL_MOUNTLESS=1                   強制部署無掛載模式(默認僅「無 CAP_SYS_ADMIN
                                                且無 user namespace」環境自動部署)
   DSND_MOUNTLESS_ROOT=<dir>                  無掛載映像庫根目錄(默認 /var/lib/dsnd-images)
-  DSND_EXECUTOR=auto|chroot|proot            無掛載容器執行器(默認 auto:實測 proot → chroot)
+  DSND_EXECUTOR=auto|proot|chroot|direct            無掛載容器執行器(默認 auto:實測 proot → chroot)
   DSND_VOLUME_ROOT=<dir>                     具名卷根目錄(默認 /var/lib/dsnd-volumes)
   DSND_REAL_DOCKER_HOME=<dir>                被接管的真實 docker CLI 存放目錄
                                                (默認 /usr/local/lib/docker-nosystemd)

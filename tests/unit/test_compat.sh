@@ -170,7 +170,7 @@ test_executor_pick_probes_chroot() {
     _dsnd_chroot_ok() { return 0; }
     assert_eq "僅 chroot 可用時應選 chroot" chroot "$(_dsnd_executor_pick)"
     _dsnd_chroot_ok() { return 1; }
-    assert_eq "chroot 與 proot 皆不可用應回報 none" none "$(_dsnd_executor_pick)"
+    assert_eq "chroot 與 proot 皆不可用應退回 direct" direct "$(_dsnd_executor_pick)"
     local out
     out="$( (dsnd_cmd_run --name np1 busybox:latest) 2>&1 )"
     assert_contains "執行器不可用時應提示安裝 proot" "proot" "$out"
@@ -249,7 +249,7 @@ CHSTUB
     rc=0; ( export PATH="$fake:$PATH"; _dsnd_chroot_ok ) || rc=$?
     assert_eq "chroot / 假成功不得判為可用" 1 "$rc"
     out="$( export PATH="$fake:$PATH" DSND_EXECUTOR=auto; _dsnd_proot_ok() { return 1; }; _dsnd_executor_pick )"
-    assert_eq "chroot 假成功且 proot 不可用時應回 none" none "$out"
+    assert_eq "chroot 假成功且 proot 不可用時應退回 direct" direct "$out"
     cat >"$fake/chroot" <<'CHSTUB2'
 #!/bin/sh
 echo "chroot: failed to run command '/bin/true': No such file or directory" >&2
@@ -258,6 +258,48 @@ CHSTUB2
     chmod +x "$fake/chroot"
     rc=0; ( export PATH="$fake:$PATH"; _dsnd_chroot_ok ) || rc=$?
     assert_eq "僅缺執行檔應視為 chroot 可用" 0 "$rc"
+    _clear_overrides
+}
+
+test_direct_executor() {
+    _clear_overrides
+    _cp_setup
+    local r="$T/dir-rfs" host="$T/dir-host" crdir="$T/dir-cr" libs out rc
+    rm -rf "$r" "$host" "$crdir"
+    mkdir -p "$r/lib64" "$r/usr/lib" "$r/app" "$host" "$crdir"
+    : >"$r/lib64/ld-linux-x86-64.so.2"
+    assert_eq "應找到 rootfs 內的動態載入器" "$r/lib64/ld-linux-x86-64.so.2" "$(_dsnd_direct_ld "$r")"
+    rc=0; _dsnd_direct_ld "$T/dir-empty" >/dev/null 2>&1 || rc=$?
+    assert_eq "沒有載入器應回報失敗" 1 "$rc"
+    libs="$(_dsnd_direct_libpath "$r")"
+    assert_contains "library-path 應含存在的 lib64" "$r/lib64" "$libs"
+    assert_not_contains "library-path 不得含不存在的目錄" "$r/usr/lib64" "$libs"
+    DSND_DIRECT_ROOT="$host" _dsnd_direct_link /app "$r/app" "$crdir"
+    assert_eq "容器路徑應連到實體目標" "$r/app" "$(readlink "$host/app")"
+    assert_contains "應記錄已建立的連結" "/app" "$(cat "$crdir/links")"
+    DSND_DIRECT_ROOT="$host" _dsnd_direct_unlink "$crdir"
+    rc=0; if [[ -L "$host/app" ]]; then rc=1; fi
+    assert_eq "移除容器應清掉連結" 0 "$rc"
+    RUN_WD=/app
+    _dsnd_exec_prefix "$r" direct 0:0
+    out="${EXEC_CMD[*]}"
+    unset RUN_WD
+    assert_contains "direct 應以 sh 包裝執行" "/bin/sh" "$out"
+    assert_contains "direct 應帶 --library-path" "--library-path" "$out"
+    assert_contains "direct 應帶 rootfs" "$r/lib64/ld-linux-x86-64.so.2" "$out"
+    _clear_overrides
+}
+
+test_direct_static_image() {
+    _clear_overrides
+    _cp_setup
+    local r="$T/dir-static" rc
+    mkdir -p "$r/bin"
+    RUN_WD=/
+    rc=0; _dsnd_exec_prefix "$r" direct 0:0 || rc=$?
+    assert_eq "靜態映像也要能組出 direct 命令" 0 "$rc"
+    assert_eq "沒有載入器時載入器參數應為空" "" "${EXEC_CMD[6]}"
+    assert_contains "靜態映像仍以 sh 包裝執行" "/bin/sh" "${EXEC_CMD[*]}"
     _clear_overrides
 }
 

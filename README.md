@@ -122,7 +122,7 @@ DSND_MOUNTLESS_ROOT=<dir>                 # 無掛載映像庫根目錄(默認 /
 ## 測試
 
 ```bash
-bash tests/run-tests.sh              # 單元測試(bash mini 框架,16 檔 519 斷言;單文件逾時自動標記 TIMEOUT)
+bash tests/run-tests.sh              # 單元測試(bash mini 框架,16 檔 532 斷言;單文件逾時自動標記 TIMEOUT)
 bash tests/run-tests.sh && shellcheck install.sh src/docker-nosystemd.sh
 bash tests/integration/test_install_debian.sh   # 需 root + 無 systemd 的 Debian
 ```
@@ -189,7 +189,7 @@ docker rmi nginx:alpine
 - 映像存放於 `/var/lib/dsnd-images/images/<映像名>/`(`/`、`:` 轉 `_`;OCI layout;`DSND_MOUNTLESS_ROOT` 可改);刪除語意(whiteout / 不透明目錄)、硬連結與 file capability xattr 由 umoci 正確還原
 - `docker run` 沿用上一節 `run` 子命令的全部選項與限制;另會套用映像的 `ENV` / `WORKDIR`(用戶 `-e` / `-w` 可覆蓋),並注入宿主 `/etc/resolv.conf`(保 DNS)與基本 `/dev` 節點(權限允許時)
 - `docker-nosystemd doctor` 顯示 `無掛載模式` 部署狀態;`docker-nosystemd pull / images / rmi` 為等效手動命令
-- **容器執行器**:`auto` 會實測 `proot` 與 `chroot` — 受限平台常連 `CAP_SYS_CHROOT` 都沒有(`chroot: Operation not permitted`),故優先 `proot`、其次 `chroot`;兩者皆不可用時 `install` 會警告且 `docker run` 直接要求 `apt-get install -y proot`(`DSND_EXECUTOR=proot|chroot` 可指定,`doctor` 的 `容器執行器` 欄顯示探測結果);套件庫的舊版 `proot`(5.1.x)沒有 `--kill-on-exit`,腳本會實測後自動省略;`chroot` 會在臨時子目錄實測(部分平台 `chroot /` 是假成功)
+- **容器執行器**:`auto` 會實測 `proot` 與 `chroot` — 受限平台常連 `CAP_SYS_CHROOT` 都沒有(`chroot: Operation not permitted`),故優先 `proot`、其次 `chroot`;兩者皆不可用時 `install` 會警告且 `docker run` 直接要求 `apt-get install -y proot`(`DSND_EXECUTOR=proot|chroot` 可指定,`doctor` 的 `容器執行器` 欄顯示探測結果);套件庫的舊版 `proot`(5.1.x)沒有 `--kill-on-exit`,腳本會實測後自動省略;`chroot` 會在臨時子目錄實測(部分平台 `chroot /` 是假成功)；三者皆不可用時（零 capability 且 ptrace 被 seccomp 擋）退回 `direct`：不做隔離、與宿主共用檔案系統與網路，以映像內的 `ld.so --library-path` 執行（靜態連結映像直接執行），容器內絕對路徑以 symlink 掛到宿主根並在 `docker rm` 時清除
 - **不支援**:端口映射、網路隔離;`-v` 在 chroot 執行器為單向快照複製(啟動 copy-in、停止回寫),`proot` 可用時為真實 bind
 - 需要完整 Docker(含 compose)時,只能由宿主放寬:`docker run --privileged`,或 `--cap-add SYS_ADMIN --security-opt seccomp=unconfined`
 
